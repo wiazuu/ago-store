@@ -3,7 +3,11 @@ import { requireAdminRequest } from "@/lib/admin-auth.server";
 import { looksLikeAdminData, publicAdminContent, readAdminContent, writeAdminContent } from "@/lib/admin-content.server";
 import { clientIp, privacyHash } from "@/lib/security.server";
 
-const responseHeaders = { "Cache-Control": "no-store, no-cache, must-revalidate", Pragma: "no-cache" };
+const responseHeaders = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+  Pragma: "no-cache",
+  "X-Ago-Storage": "postgresql-normalized",
+};
 
 export const Route = createFileRoute("/api/admin-state")({
   server: { handlers: {
