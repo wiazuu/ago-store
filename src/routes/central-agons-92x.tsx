@@ -79,6 +79,7 @@ function AdminLayout() {
     "/central-agons-92x/redefinir-senha",
   ].includes(pathname);
   const [hydrated, setHydrated] = useState(false);
+  const [contentReady, setContentReady] = useState(false);
 
   useEffect(() => {
     const persistence = useShopStore.persist;
@@ -93,6 +94,7 @@ function AdminLayout() {
 
   useEffect(() => {
     if (!hydrated || loginPage) return;
+    setContentReady(false);
     void fetch("/api/admin-session", { cache: "no-store" })
       .then((response) => response.json())
       .then((session: { authenticated?: boolean }) => {
@@ -101,17 +103,21 @@ function AdminLayout() {
           navigate({ to: "/central-agons-92x/entrar" });
           return;
         }
+        setAdmin(true);
         return fetch("/api/admin-state", { cache: "no-store" })
           .then((response) => response.json())
           .then((payload: { data?: AdminData }) => {
-            if (payload.data) useAdminStore.getState().replaceData(payload.data);
+            if (!payload.data) throw new Error("Conteúdo do banco não foi carregado.");
+            useAdminStore.getState().replaceData(payload.data);
+            localStorage.removeItem("ago-admin-v1");
+            setContentReady(true);
           });
       })
       .catch(() => navigate({ to: "/central-agons-92x/entrar" }));
   }, [hydrated, loginPage, navigate, setAdmin]);
 
   if (loginPage) return <Outlet />;
-  if (!hydrated || !authed) return null;
+  if (!hydrated || !authed || !contentReady) return null;
 
   const logout = async () => {
     await fetch("/api/admin-session", {
@@ -178,7 +184,7 @@ function AdminLayout() {
             >
               Ver loja →
             </a>
-            <AdminPublishButton />
+            <AdminPublishButton enabled={contentReady} />
           </div>
         </header>
         <nav className="scrollbar-none flex gap-1 overflow-x-auto border-b bg-card px-3 py-2 lg:hidden">

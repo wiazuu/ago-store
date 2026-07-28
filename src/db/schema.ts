@@ -11,6 +11,18 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import type {
+  AppearanceConfig,
+  Banner,
+  Category,
+  Coupon,
+  HomeConfig,
+  InstitutionalContent,
+  Kit,
+  Objective,
+  Order,
+  Product,
+} from "@/data/types";
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   dataType() {
@@ -70,6 +82,126 @@ export const siteContent = pgTable("site_content", {
   key: text("key").primaryKey(),
   data: jsonb("data").notNull(),
   version: integer("version").notNull().default(1),
+  updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const catalogCategories = pgTable(
+  "catalog_categories",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    active: boolean("active").notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    data: jsonb("data").$type<Category>().notNull(),
+    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("catalog_categories_slug_unique").on(table.slug),
+    index("catalog_categories_active_order_idx").on(table.active, table.sortOrder),
+  ],
+);
+
+export const catalogObjectives = pgTable(
+  "catalog_objectives",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    active: boolean("active").notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    data: jsonb("data").$type<Objective>().notNull(),
+    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("catalog_objectives_slug_unique").on(table.slug),
+    index("catalog_objectives_active_order_idx").on(table.active, table.sortOrder),
+  ],
+);
+
+export const catalogProducts = pgTable(
+  "catalog_products",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    categoryId: text("category_id").notNull(),
+    active: boolean("active").notNull().default(true),
+    featured: boolean("featured").notNull().default(false),
+    priceCents: integer("price_cents").notNull().default(0),
+    data: jsonb("data").$type<Product>().notNull(),
+    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("catalog_products_slug_unique").on(table.slug),
+    index("catalog_products_category_active_idx").on(table.categoryId, table.active),
+    index("catalog_products_featured_idx").on(table.featured),
+  ],
+);
+
+export const catalogKits = pgTable(
+  "catalog_kits",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    active: boolean("active").notNull().default(true),
+    priceCents: integer("price_cents").notNull().default(0),
+    data: jsonb("data").$type<Kit>().notNull(),
+    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("catalog_kits_slug_unique").on(table.slug),
+    index("catalog_kits_active_idx").on(table.active),
+  ],
+);
+
+export const siteBanners = pgTable(
+  "site_banners",
+  {
+    id: text("id").primaryKey(),
+    location: text("location").notNull(),
+    active: boolean("active").notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    data: jsonb("data").$type<Banner>().notNull(),
+    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("site_banners_location_active_idx").on(table.location, table.active)],
+);
+
+export const siteCoupons = pgTable(
+  "site_coupons",
+  {
+    id: text("id").primaryKey(),
+    code: text("code").notNull(),
+    active: boolean("active").notNull().default(true),
+    data: jsonb("data").$type<Coupon>().notNull(),
+    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("site_coupons_code_unique").on(table.code),
+    index("site_coupons_active_idx").on(table.active),
+  ],
+);
+
+export const siteSettings = pgTable("site_settings", {
+  key: text("key").primaryKey(),
+  data: jsonb("data")
+    .$type<HomeConfig | InstitutionalContent | AppearanceConfig | Order[] | { normalized: true }>()
+    .notNull(),
   updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
