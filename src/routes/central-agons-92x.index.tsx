@@ -1,99 +1,168 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import {
-  CalendarDays,
-  CircleDollarSign,
-  ClipboardList,
-  CookingPot,
-  ShoppingCart,
-  Truck,
-  UserRound,
-} from "lucide-react";
-import { useAdminOperations } from "@/hooks/use-admin-operations";
-import { brl } from "@/lib/format";
-export const Route = createFileRoute("/central-agons-92x/")({ component: AdminDashboard });
-function AdminDashboard() {
-  const { data, loading, error } = useAdminOperations();
-  if (loading) return <p className="text-muted-foreground">Carregando indicadores reais...</p>;
-  if (!data || error) return <p className="text-destructive">{error || "Dados indisponíveis."}</p>;
-  const cards = [
-    {
-      icon: CircleDollarSign,
-      label: "Faturamento pago",
-      value: brl(data.metrics.revenueCents / 100),
-    },
-    { icon: ShoppingCart, label: "Pedidos pagos", value: data.metrics.paidOrders },
-    { icon: ClipboardList, label: "Pedidos em andamento", value: data.metrics.pendingOrders },
-    { icon: UserRound, label: "Clientes cadastrados", value: data.metrics.activeCustomers },
-    { icon: CalendarDays, label: "Pedidos de hoje", value: data.metrics.todayOrders },
-    { icon: CookingPot, label: "Ticket médio", value: brl(data.metrics.averageTicketCents / 100) },
-  ];
-  const recent = data.orders.slice(0, 8);
+import { useState, type ReactNode } from "react";
+import { AlertTriangle, ChevronRight } from "lucide-react";
+import { lastDays, PeriodPicker } from "@/components/admin/PeriodPicker";
+import { RankedList, RevenueChart } from "@/components/admin/SalesCharts";
+import { PageHeader, Panel, QueryState } from "@/components/admin/ui";
+import { useAdminQuery } from "@/lib/admin-client";
+import { money } from "@/lib/format";
+
+export const Route = createFileRoute("/central-agons-92x/")({ component: Dashboard });
+
+const base = "/central-agons-92x";
+
+function Dashboard() {
+  const [period, setPeriod] = useState(() => lastDays(30));
+  const query = useAdminQuery("dashboard", period, { refetchInterval: 60_000 });
   return (
-    <div className="space-y-6">
-      <header>
-        <p className="section-kicker">Dados do PostgreSQL</p>
-        <h1 className="font-display text-3xl">Visão geral da Agô</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Indicadores baseados em pedidos e clientes reais.
-        </p>
-      </header>
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-6">
-        {cards.map(({ icon: Icon, label, value }) => (
-          <div key={label} className="rounded-2xl bg-card p-5 brand-shadow">
-            <Icon className="mb-3 h-5 w-5 text-primary-dark" />
-            <div className="font-display text-2xl">{value}</div>
-            <div className="mt-1 text-xs text-muted-foreground">{label}</div>
-          </div>
-        ))}
-      </div>
-      <div className="grid gap-6 xl:grid-cols-[1.5fr_1fr]">
-        <section className="rounded-2xl border bg-card p-5">
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-xl">Pedidos recentes</h2>
-            <Link to="/central-agons-92x/pedidos" className="text-sm font-bold text-primary-dark">
-              Ver todos →
-            </Link>
-          </div>
-          <div className="mt-4 divide-y">
-            {recent.map((order) => (
-              <div key={order.id} className="flex items-center justify-between gap-4 py-3 text-sm">
-                <div className="min-w-0">
-                  <strong>{order.customer.name || "Cliente"}</strong>
-                  <div className="truncate text-xs text-muted-foreground">
-                    {order.id} · {order.status}
+    <>
+      <PageHeader title="Visão geral">
+        <PeriodPicker value={period} onChange={setPeriod} />
+      </PageHeader>
+      <QueryState query={query}>
+        {(data) => {
+          const { sales, attention } = data;
+          const alerts: {
+            show: number;
+            text: string[];
+            to: string;
+            search?: object;
+          }[] = [
+            {
+              show: attention.toPick,
+              text: ["pedido para separar", "pedidos para separar"],
+              to: "pedidos",
+              search: { status: "separar" },
+            },
+            {
+              show: attention.toShip,
+              text: ["pedido embalado esperando saída", "pedidos embalados esperando saída"],
+              to: "entregas",
+            },
+            {
+              show: attention.toRefund,
+              text: ["pedido com reembolso pendente", "pedidos com reembolso pendente"],
+              to: "pedidos",
+              search: { status: "reembolsar" },
+            },
+            {
+              show: data.soldOut,
+              text: ["variação esgotada", "variações esgotadas"],
+              to: "estoque",
+              search: { situacao: "esgotados" },
+            },
+            {
+              show: data.low,
+              text: ["variação com estoque baixo", "variações com estoque baixo"],
+              to: "estoque",
+              search: { situacao: "baixo" },
+            },
+            {
+              show: attention.failedEmails,
+              text: ["e-mail não enviado", "e-mails não enviados"],
+              to: "notificacoes",
+            },
+            {
+              show: attention.subscriptions,
+              text: ["assinatura antiga ainda ativa", "assinaturas antigas ainda ativas"],
+              to: "assinaturas",
+            },
+          ].filter((item) => item.show > 0);
+          return (
+            <div className="space-y-6">
+              <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                {(
+                  [
+                    ["Faturamento", money(sales.revenueCents)],
+                    ["Pedidos pagos", sales.orders],
+                    ["Ticket médio", money(sales.averageTicketCents)],
+                    ["Novos clientes", `${data.newCustomers} de ${data.customers}`],
+                    ["Produtos à venda", data.activeProducts],
+                    ["Variações esgotadas", data.soldOut],
+                    ["Estoque baixo", data.low],
+                    ["Descontos dados", money(sales.discountCents)],
+                  ] as [string, ReactNode][]
+                ).map(([label, value]) => (
+                  <div key={label} className="rounded-2xl bg-card p-4 brand-shadow sm:p-5">
+                    <dt className="text-xs text-muted-foreground">{label}</dt>
+                    <dd className="mt-1 font-display text-2xl">{value}</dd>
                   </div>
-                </div>
-                <strong>{brl(order.totalCents / 100)}</strong>
+                ))}
+              </dl>
+
+              <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
+                <Panel title="Faturamento">
+                  <RevenueChart series={sales.series} />
+                </Panel>
+                <section className="rounded-2xl bg-charcoal p-5 text-cream sm:p-6">
+                  <h2 className="font-display text-xl">Precisa de você</h2>
+                  {alerts.length ? (
+                    <ul className="mt-3 divide-y divide-cream/15">
+                      {alerts.map((item) => (
+                        <li key={item.text[1]}>
+                          <Link
+                            to={`${base}/${item.to}` as string}
+                            search={item.search as never}
+                            className="flex items-center gap-3 py-3 text-sm hover:text-primary"
+                          >
+                            <strong className="min-w-10 font-display text-2xl text-primary">
+                              {item.show}
+                            </strong>
+                            <span className="flex-1">{item.text[item.show === 1 ? 0 : 1]}</span>
+                            <ChevronRight className="h-4 w-4" />
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-3 text-sm text-cream/75">Nada pendente agora.</p>
+                  )}
+                </section>
               </div>
-            ))}
-            {recent.length === 0 && (
-              <p className="py-8 text-center text-muted-foreground">Nenhum pedido ainda.</p>
-            )}
-          </div>
-        </section>
-        <section className="rounded-2xl bg-charcoal p-5 text-cream">
-          <Truck className="h-7 w-7 text-primary" />
-          <h2 className="mt-4 font-display text-2xl">Operação do dia</h2>
-          <p className="mt-2 text-sm text-cream/70">
-            Acesse logística para acompanhar retiradas e entregas, ou produção para ver o total de
-            cada refeição.
-          </p>
-          <div className="mt-5 grid gap-2">
-            <Link
-              to="/central-agons-92x/logistica"
-              className="rounded-xl bg-primary px-4 py-3 text-center font-bold text-charcoal"
-            >
-              Abrir logística
-            </Link>
-            <Link
-              to="/central-agons-92x/producao"
-              className="rounded-xl border border-cream/20 px-4 py-3 text-center font-bold"
-            >
-              Ver produção
-            </Link>
-          </div>
-        </section>
-      </div>
-    </div>
+
+              <div className="grid items-start gap-6 lg:grid-cols-2">
+                <Panel title="Mais vendidos">
+                  <RankedList
+                    empty="Nenhuma venda no período."
+                    rows={sales.products.slice(0, 8).map((row) => ({
+                      name: row.name,
+                      detail: row.sku ?? "",
+                      value: row.qty,
+                      text: `${row.qty} un`,
+                    }))}
+                  />
+                </Panel>
+                <Panel title="Vendas por categoria">
+                  <RankedList
+                    empty="Nenhuma venda no período."
+                    rows={sales.categories.slice(0, 8).map((row) => ({
+                      name: row.name,
+                      value: row.revenueCents,
+                      text: money(row.revenueCents),
+                    }))}
+                  />
+                </Panel>
+              </div>
+
+              {data.outdated.length > 0 && (
+                <section className="rounded-2xl border border-primary/40 bg-orange-soft p-5">
+                  <h2 className="flex items-center gap-2 font-display text-xl">
+                    <AlertTriangle className="h-5 w-5" /> Textos que ainda falam de refeições
+                  </h2>
+                  <p className="mt-1 text-sm">
+                    Foram escritos antes da mudança para empório. Revise e publique a nova versão.
+                  </p>
+                  <ul className="mt-3 list-inside list-disc text-sm">
+                    {data.outdated.map((place) => (
+                      <li key={place}>{place}</li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </div>
+          );
+        }}
+      </QueryState>
+    </>
   );
 }

@@ -1,5 +1,6 @@
 import "@tanstack/react-start/server-only";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
   customerAddresses,
   customerFavorites,
@@ -9,6 +10,8 @@ import {
   shopOrders,
 } from "@/db/schema";
 import { getDatabase } from "@/db/client.server";
+import { listProducts } from "@/lib/catalog.server";
+import { linkGuestOrders } from "@/lib/customer-verification.server";
 import { expireStalePendingOrders } from "@/lib/orders.server";
 import { getStripe } from "@/lib/stripe.server";
 
@@ -19,15 +22,11 @@ export async function getCustomerAccount(user: { userId: string; email: string }
     .update(customerUsers)
     .set({ referralCode: `AGO${user.userId.replace(/-/g, "").slice(0, 8).toUpperCase()}` })
     .where(and(eq(customerUsers.id, user.userId), sql`${customerUsers.referralCode} is null`));
-  await db
-    .update(shopOrders)
-    .set({ customerUserId: user.userId })
-    .where(
-      and(
-        sql`${shopOrders.customer}->>'email' = ${user.email}`,
-        sql`${shopOrders.customerUserId} is null`,
-      ),
-    );
+  const [account] = await db
+    .select({ verifiedAt: customerUsers.emailVerifiedAt })
+    .from(customerUsers)
+    .where(eq(customerUsers.id, user.userId));
+  if (account?.verifiedAt) await linkGuestOrders(user.userId, user.email);
   const [profile, orders, addresses, favorites, subscriptions] = await Promise.all([
     db
       .select({
@@ -38,19 +37,25 @@ export async function getCustomerAccount(user: { userId: string; email: string }
         loyaltyPoints: customerUsers.loyaltyPoints,
         referralCode: customerUsers.referralCode,
         createdAt: customerUsers.createdAt,
+        emailVerifiedAt: customerUsers.emailVerifiedAt,
       })
       .from(customerUsers)
       .where(eq(customerUsers.id, user.userId))
       .limit(1),
     db
-      .select()
+      .select({
+        id: shopOrders.id,
+        status: shopOrders.status,
+        paymentStatus: shopOrders.paymentStatus,
+        items: shopOrders.items,
+        totalCents: shopOrders.totalCents,
+        fulfillmentType: shopOrders.fulfillmentType,
+        deliveryDate: shopOrders.deliveryDate,
+        deliveryWindow: shopOrders.deliveryWindow,
+        createdAt: shopOrders.createdAt,
+      })
       .from(shopOrders)
-      .where(
-        or(
-          eq(shopOrders.customerUserId, user.userId),
-          sql`${shopOrders.customer}->>'email' = ${user.email}`,
-        ),
-      )
+      .where(eq(shopOrders.customerUserId, user.userId))
       .orderBy(desc(shopOrders.createdAt))
       .limit(100),
     db
@@ -59,10 +64,16 @@ export async function getCustomerAccount(user: { userId: string; email: string }
       .where(eq(customerAddresses.userId, user.userId))
       .orderBy(desc(customerAddresses.isDefault), desc(customerAddresses.updatedAt)),
     db
-      .select()
+      .select({ productId: customerFavorites.productId })
       .from(customerFavorites)
       .where(eq(customerFavorites.userId, user.userId))
-      .orderBy(desc(customerFavorites.createdAt)),
+      .orderBy(desc(customerFavorites.createdAt))
+      // Favoritos antigos de refeições continuam gravados, mas só produtos atuais são exibidos.
+      .then((rows) => rows.map((row) => row.productId))
+      .then((ids) => ids.filter((id) => z.string().uuid().safeParse(id).success))
+      .then(async (ids) =>
+        ids.length ? (await listProducts({ ids, porPagina: 60 })).products : [],
+      ),
     db
       .select()
       .from(customerSubscriptions)
@@ -71,7 +82,12 @@ export async function getCustomerAccount(user: { userId: string; email: string }
   ]);
   const histories = orders.length
     ? await db
-        .select()
+        // A observação da equipe e o responsável são internos.
+        .select({
+          orderId: orderStatusHistory.orderId,
+          status: orderStatusHistory.status,
+          createdAt: orderStatusHistory.createdAt,
+        })
         .from(orderStatusHistory)
         .where(
           sql`${orderStatusHistory.orderId} in (${sql.join(
@@ -94,6 +110,8 @@ export async function saveCustomerAddress(
     number: string;
     complement?: string;
     district: string;
+    city: string;
+    state: string;
     isDefault?: boolean;
   },
 ) {
@@ -113,8 +131,8 @@ export async function saveCustomerAddress(
         number: input.number,
         complement: input.complement || null,
         district: input.district,
-        city: "Manaus",
-        state: "AM",
+        city: input.city,
+        state: input.state,
         isDefault: Boolean(input.isDefault),
         updatedAt: new Date(),
       })
@@ -158,8 +176,8 @@ export async function saveCustomerAddress(
       number: input.number,
       complement: input.complement || null,
       district: input.district,
-      city: "Manaus",
-      state: "AM",
+      city: input.city,
+      state: input.state,
       isDefault: Boolean(input.isDefault),
     })
     .returning();
@@ -184,7 +202,7 @@ export async function toggleCustomerFavorite(userId: string, productId: string) 
 export async function updateCustomerSubscription(
   userId: string,
   id: string,
-  status: "active" | "paused" | "cancelled",
+  status: "paused" | "cancelled",
 ) {
   const db = getDatabase();
   const [current] = await db
@@ -198,7 +216,7 @@ export async function updateCustomerSubscription(
     if (status === "cancelled") await stripe.subscriptions.cancel(current.stripeSubscriptionId);
     else
       await stripe.subscriptions.update(current.stripeSubscriptionId, {
-        pause_collection: status === "paused" ? { behavior: "void" } : "",
+        pause_collection: { behavior: "void" },
       });
   }
   const [row] = await db

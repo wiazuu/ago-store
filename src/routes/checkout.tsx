@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { z } from "zod";
 import {
   ArrowLeft,
@@ -11,15 +11,19 @@ import {
   LockKeyhole,
   QrCode,
   ShieldCheck,
+  ShoppingBag,
+  Store,
   Truck,
 } from "lucide-react";
-import { useShopStore } from "@/store/shop-store";
-import { useAdminStore, useInstitutional } from "@/store/admin-store";
+import { CouponField } from "@/components/shop/CartDrawer";
+import { ProductImage } from "@/components/shop/ProductImage";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { brl } from "@/lib/format";
-import { calculateOrderSummary } from "@/lib/commerce";
+import { useCartQuote } from "@/hooks/use-cart-quote";
+import { leadTimeLabel, money } from "@/lib/format";
+import { loadDeliveryInfo } from "@/lib/store.functions";
+import { useCartReady, useShopStore } from "@/store/shop-store";
 
 const checkoutSearchSchema = z.object({ pagamento: z.string().optional() });
 
@@ -57,12 +61,15 @@ type FulfillmentDay = {
   day: string;
   deliveryEnabled: boolean;
   pickupEnabled: boolean;
-  available: number;
   note: string | null;
 };
 
 export const Route = createFileRoute("/checkout")({
   validateSearch: checkoutSearchSchema,
+  loader: () => loadDeliveryInfo(),
+  head: () => ({
+    meta: [{ title: "Finalizar compra | agô" }, { name: "robots", content: "noindex" }],
+  }),
   component: CheckoutPage,
 });
 
@@ -70,18 +77,19 @@ function CheckoutPage() {
   const { pagamento } = Route.useSearch();
   const items = useShopStore((state) => state.items);
   const couponCode = useShopStore((state) => state.coupon);
-  const coupons = useAdminStore((state) => state.coupons);
-  const institutional = useInstitutional();
+  const openDrawer = useShopStore((state) => state.openDrawer);
+  const setLastAttempt = useShopStore((state) => state.setLastAttempt);
+  const info = Route.useLoaderData();
+  const ready = useCartReady();
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [availableDays, setAvailableDays] = useState<FulfillmentDay[]>([]);
-  const attemptId = useRef<string | null>(null);
   const [customer, setCustomer] = useState<Customer>({ name: "", email: "", phone: "", cpf: "" });
   const [delivery, setDelivery] = useState<Delivery>({
-    fulfillmentType: "delivery",
+    fulfillmentType: info.deliveryEnabled ? "delivery" : "pickup",
     scheduledDate: "",
-    deliveryWindow: "tarde",
+    deliveryWindow: (info.windows[0]?.id ?? "manha") as Delivery["deliveryWindow"],
     cep: "",
     street: "",
     number: "",
@@ -92,11 +100,14 @@ function CheckoutPage() {
     notes: "",
   });
 
-  useEffect(() => {
+  const loadDays = () =>
     void fetch("/api/delivery-calendar", { cache: "no-store" })
       .then((response) => response.json())
       .then((payload: { days?: FulfillmentDay[] }) => setAvailableDays(payload.days || []))
       .catch(() => setAvailableDays([]));
+
+  useEffect(() => {
+    loadDays();
     void fetch("/api/customer-session", { cache: "no-store" })
       .then((response) => response.json())
       .then(
@@ -148,21 +159,26 @@ function CheckoutPage() {
       .catch(() => undefined);
   }, []);
 
-  const summary = useMemo(
-    () =>
-      calculateOrderSummary({
-        lines: items.map((item) => ({
-          productId: item.productId,
-          qty: item.qty,
-          unitPrice: item.price,
-        })),
-        couponCode,
-        coupons,
-        freeShippingMin: institutional.freeShippingMin,
-        fulfillmentType: delivery.fulfillmentType,
-      }),
-    [couponCode, coupons, delivery.fulfillmentType, institutional.freeShippingMin, items],
-  );
+  // Ao voltar da Stripe pelo botão do navegador, a página reaparece como foi deixada.
+  useEffect(() => {
+    const restore = (event: PageTransitionEvent) => event.persisted && setLoading(false);
+    window.addEventListener("pageshow", restore);
+    return () => window.removeEventListener("pageshow", restore);
+  }, []);
+
+  const pickup = delivery.fulfillmentType === "pickup";
+  const { quote, isError, isPlaceholderData, refetch } = useCartQuote({
+    fulfillmentType: delivery.fulfillmentType,
+    cep: delivery.cep,
+    enabled: ready,
+  });
+  const summary = quote?.summary;
+  const shipping = quote?.shipping;
+  const blocked =
+    Boolean(quote?.unavailable.length) || Boolean(quote?.lines.some((line) => line.problem));
+  const days = availableDays.filter((day) => (pickup ? day.pickupEnabled : day.deliveryEnabled));
+  const dayNote = days.find((day) => day.day === delivery.scheduledDate)?.note;
+  const firstRegion = info.regions[0];
 
   const updateCustomer = (field: keyof Customer, value: string) =>
     setCustomer((current) => ({ ...current, [field]: value }));
@@ -198,35 +214,47 @@ function CheckoutPage() {
     if (!delivery.district.trim() || !delivery.city.trim() || delivery.state.trim().length !== 2) {
       return setError("Preencha bairro, cidade e UF.");
     }
+    if (shipping?.status === "unavailable")
+      return setError("Ainda não entregamos neste CEP. Confira o número ou escolha retirada.");
     setStep(3);
   };
 
   const payWithStripe = async () => {
+    if (!summary) return;
     setError(null);
     setLoading(true);
-    attemptId.current ??= crypto.randomUUID();
+    // Cada tentativa é um pedido novo. A anterior é encerrada para devolver o estoque reservado.
+    const replacesAttemptId = useShopStore.getState().lastAttemptId;
+    const attemptId = crypto.randomUUID();
+    setLastAttempt(attemptId);
 
     try {
       const response = await fetch("/api/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          attemptId: attemptId.current,
-          items: items.map((item) => ({
-            productId: item.productId,
-            qty: item.qty,
-            selections: item.selections?.map(({ productId, qty }) => ({ productId, qty })),
-          })),
+          attemptId,
+          replacesAttemptId,
+          expectedTotalCents: summary.totalCents,
+          items: items.map(({ variantId, qty }) => ({ variantId, qty })),
           coupon: couponCode,
-          subscriptionInterval:
-            items.find((item) => item.subscriptionInterval)?.subscriptionInterval || null,
           customer,
           delivery,
         }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.url)
+      const data = (await response.json().catch(() => ({}))) as {
+        url?: string;
+        error?: string;
+        code?: string;
+      };
+      if (!response.ok || !data.url) {
+        if (data.code === "schedule") {
+          setStep(2);
+          loadDays();
+        }
+        void refetch();
         throw new Error(data.error ?? "Não foi possível abrir o pagamento.");
+      }
       window.location.assign(data.url);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Não foi possível abrir o pagamento.");
@@ -234,31 +262,42 @@ function CheckoutPage() {
     }
   };
 
+  if (!ready)
+    return (
+      <main className="container-page grid min-h-[60vh] place-items-center" aria-busy>
+        <LoaderCircle className="h-10 w-10 animate-spin text-primary" />
+        <span className="sr-only" role="status">
+          Abrindo sua sacola
+        </span>
+      </main>
+    );
+
   if (items.length === 0) {
     return (
       <main className="container-page py-20 text-center sm:py-28">
         <div className="mx-auto max-w-lg rounded-3xl bg-card p-8 brand-shadow sm:p-12">
-          <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-orange-soft text-2xl">
-            🛍️
+          <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-orange-soft">
+            <ShoppingBag className="h-7 w-7 text-primary-dark" />
           </div>
           <h1 className="font-display text-3xl">Sua sacola está vazia</h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            Escolha suas refeições antes de seguir para o pagamento.
+            Escolha seus produtos antes de seguir para o pagamento.
           </p>
-          <Link to="/">
-            <Button className="mt-6">Explorar cardápio</Button>
-          </Link>
+          <Button asChild className="mt-6">
+            <Link to="/produtos">Explorar produtos</Link>
+          </Button>
         </div>
       </main>
     );
   }
 
+  const count = items.reduce((sum, item) => sum + item.qty, 0);
   const steps = ["Seus dados", "Entrega", "Pagamento"];
 
   return (
     <main className="container-page py-8 sm:py-12">
       <Link
-        to="/"
+        to="/produtos"
         className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-secondary"
       >
         <ArrowLeft className="h-4 w-4" /> Continuar comprando
@@ -373,33 +412,58 @@ function CheckoutPage() {
               <div>
                 <h2 className="font-display text-2xl">Como você quer receber?</h2>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  Entregamos em toda Manaus por R$ 15 ou você pode retirar gratuitamente no nosso
-                  local.
+                  Escolha o recebimento, a data e o período. Há horários{" "}
+                  {leadTimeLabel(info.leadDays)}.
                 </p>
-                <p className="mt-3 rounded-xl bg-orange-soft px-4 py-3 text-sm text-charcoal">
-                  Precisamos de dois dias completos para preparar seu pedido. Por isso, um pedido
-                  feito no dia 23 fica disponível para entrega ou retirada a partir do dia 26.
-                </p>
-                <div className="mt-6 grid gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => updateDelivery("fulfillmentType", "delivery")}
-                    className={`rounded-2xl border p-4 text-left ${delivery.fulfillmentType === "delivery" ? "border-primary bg-orange-soft" : "bg-background"}`}
-                  >
-                    <Truck className="mb-2 h-5 w-5 text-primary-dark" />
-                    <strong>Entrega em Manaus</strong>
-                    <p className="mt-1 text-xs text-muted-foreground">Taxa única de R$ 15</p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => updateDelivery("fulfillmentType", "pickup")}
-                    className={`rounded-2xl border p-4 text-left ${delivery.fulfillmentType === "pickup" ? "border-primary bg-orange-soft" : "bg-background"}`}
-                  >
-                    <Check className="mb-2 h-5 w-5 text-secondary" />
-                    <strong>Retirada no local</strong>
-                    <p className="mt-1 text-xs text-muted-foreground">Sem taxa de entrega</p>
-                  </button>
+                <div
+                  className="mt-6 grid gap-3 sm:grid-cols-2"
+                  role="radiogroup"
+                  aria-label="Recebimento"
+                >
+                  {info.deliveryEnabled && (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!pickup}
+                      onClick={() => updateDelivery("fulfillmentType", "delivery")}
+                      className={`rounded-2xl border p-4 text-left ${!pickup ? "border-primary bg-orange-soft" : "bg-background"}`}
+                    >
+                      <Truck className="mb-2 h-5 w-5 text-primary-dark" />
+                      <strong className="block">
+                        {info.regions.length === 1 && firstRegion
+                          ? `Entrega em ${firstRegion.name}`
+                          : "Entrega"}
+                      </strong>
+                      <span className="mt-1 block text-xs text-muted-foreground">
+                        {info.regions.length === 1 && firstRegion
+                          ? firstRegion.feeCents
+                            ? `Taxa de ${money(firstRegion.feeCents)}`
+                            : "Sem taxa"
+                          : "Taxa calculada pelo CEP"}
+                      </span>
+                    </button>
+                  )}
+                  {info.pickupEnabled && (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={pickup}
+                      onClick={() => updateDelivery("fulfillmentType", "pickup")}
+                      className={`rounded-2xl border p-4 text-left ${pickup ? "border-primary bg-orange-soft" : "bg-background"}`}
+                    >
+                      <Store className="mb-2 h-5 w-5 text-secondary" />
+                      <strong className="block">Retirada no local</strong>
+                      <span className="mt-1 block text-xs text-muted-foreground">
+                        {info.pickupAddress || "Sem taxa de entrega"}
+                      </span>
+                    </button>
+                  )}
                 </div>
+                {pickup && info.pickupInstructions && (
+                  <p className="mt-3 whitespace-pre-line rounded-xl bg-orange-soft px-4 py-3 text-sm text-charcoal">
+                    {info.pickupInstructions}
+                  </p>
+                )}
                 <div className="mt-5 grid gap-4 sm:grid-cols-2">
                   <div>
                     <Label htmlFor="scheduledDate">Data</Label>
@@ -410,23 +474,17 @@ function CheckoutPage() {
                       onChange={(event) => updateDelivery("scheduledDate", event.target.value)}
                     >
                       <option value="">Selecione uma data</option>
-                      {availableDays
-                        .filter((day) =>
-                          delivery.fulfillmentType === "delivery"
-                            ? day.deliveryEnabled
-                            : day.pickupEnabled,
-                        )
-                        .map((day) => (
-                          <option key={day.day} value={day.day}>
-                            {new Date(`${day.day}T12:00:00`).toLocaleDateString("pt-BR", {
-                              weekday: "short",
-                              day: "2-digit",
-                              month: "2-digit",
-                            })}{" "}
-                            · {day.available} vagas
-                          </option>
-                        ))}
+                      {days.map((day) => (
+                        <option key={day.day} value={day.day}>
+                          {new Date(`${day.day}T12:00:00`).toLocaleDateString("pt-BR", {
+                            weekday: "long",
+                            day: "2-digit",
+                            month: "2-digit",
+                          })}
+                        </option>
+                      ))}
                     </select>
+                    {dayNote && <p className="mt-1 text-xs text-muted-foreground">{dayNote}</p>}
                   </div>
                   <div>
                     <Label htmlFor="deliveryWindow">Período</Label>
@@ -441,9 +499,11 @@ function CheckoutPage() {
                         )
                       }
                     >
-                      <option value="manha">Manhã</option>
-                      <option value="tarde">Tarde</option>
-                      <option value="noite">Noite</option>
+                      {info.windows.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {[item.label, item.hours].filter(Boolean).join(" · ")}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -458,7 +518,19 @@ function CheckoutPage() {
                         value={delivery.cep}
                         onChange={(event) => updateDelivery("cep", maskCep(event.target.value))}
                         placeholder="69000-000"
+                        aria-describedby="cep-info"
                       />
+                      <p
+                        id="cep-info"
+                        role="status"
+                        className={`mt-1 text-xs ${shipping?.status === "unavailable" ? "font-semibold text-destructive" : "text-muted-foreground"}`}
+                      >
+                        {shipping?.status === "ok" && summary
+                          ? `${shipping.region}: ${summary.shippingCents ? money(summary.shippingCents) : "entrega grátis"}`
+                          : shipping?.status === "unavailable"
+                            ? "Ainda não entregamos neste CEP."
+                            : ""}
+                      </p>
                     </div>
                     <div className="sm:col-span-4">
                       <Label htmlFor="street">Rua</Label>
@@ -588,14 +660,25 @@ function CheckoutPage() {
                   >
                     <ArrowLeft className="h-4 w-4" /> Voltar
                   </Button>
-                  <Button className="min-w-52" disabled={loading} onClick={payWithStripe}>
+                  <Button
+                    className="min-w-52"
+                    disabled={
+                      loading ||
+                      blocked ||
+                      !summary ||
+                      isPlaceholderData ||
+                      (!pickup && shipping?.status !== "ok")
+                    }
+                    onClick={() => void payWithStripe()}
+                  >
                     {loading ? (
                       <>
                         <LoaderCircle className="h-4 w-4 animate-spin" /> Abrindo Stripe...
                       </>
                     ) : (
                       <>
-                        <LockKeyhole className="h-4 w-4" /> Pagar {brl(summary.total)}
+                        <LockKeyhole className="h-4 w-4" /> Pagar{" "}
+                        {summary ? money(summary.totalCents) : ""}
                       </>
                     )}
                   </Button>
@@ -609,52 +692,105 @@ function CheckoutPage() {
           <div className="flex items-center justify-between">
             <h2 className="font-display text-xl">Resumo do pedido</h2>
             <span className="rounded-full bg-muted px-2.5 py-1 text-xs">
-              {items.reduce((sum, item) => sum + item.qty, 0)} itens
+              {count === 1 ? "1 item" : `${count} itens`}
             </span>
           </div>
           <div className="mt-5 max-h-80 space-y-4 overflow-y-auto pr-1">
-            {items.map((item) => (
-              <div key={item.productId} className="flex gap-3 text-sm">
-                <div className="relative shrink-0">
-                  <img src={item.image} alt="" className="h-14 w-14 rounded-xl object-cover" />
-                  <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-secondary px-1 text-[10px] font-bold text-cream">
-                    {item.qty}
-                  </span>
+            {items.map((item) => {
+              const line = quote?.lines.find((entry) => entry.variantId === item.variantId);
+              const problem = quote?.unavailable.includes(item.variantId)
+                ? "Este item saiu do catálogo."
+                : line?.problem;
+              return (
+                <div key={item.variantId} className="flex gap-3 pt-1.5 text-sm">
+                  <div className="relative shrink-0">
+                    <div className="h-14 w-14 overflow-hidden rounded-xl">
+                      <ProductImage src={item.image} alt="" />
+                    </div>
+                    <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-secondary px-1 text-[10px] font-bold text-cream">
+                      {item.qty}
+                    </span>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="line-clamp-2 font-medium leading-tight">{item.name}</div>
+                    <div className="mt-1 text-xs text-muted-foreground">
+                      {[item.variantName, `${money(item.priceCents)} cada`]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>
+                    {problem && (
+                      <p className="mt-1 text-xs font-semibold text-destructive">{problem}</p>
+                    )}
+                  </div>
+                  <div className="shrink-0 font-semibold">
+                    {money((line?.unitCents ?? item.priceCents) * item.qty)}
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <div className="line-clamp-2 font-medium leading-tight">{item.name}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{brl(item.price)} cada</div>
-                </div>
-                <div className="shrink-0 font-semibold">{brl(item.price * item.qty)}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
-          <div className="mt-5 space-y-2 border-t pt-5 text-sm">
+          {blocked && (
+            <button
+              type="button"
+              onClick={openDrawer}
+              className="mt-4 w-full rounded-xl bg-destructive/10 p-3 text-left text-sm font-semibold text-destructive"
+            >
+              Ajuste os itens marcados na sacola para continuar.
+            </button>
+          )}
+          <div className="mt-5 border-t pt-5">
+            <CouponField error={summary?.error ?? null} applied={summary?.coupon ?? null} />
+          </div>
+          <dl
+            className={`mt-5 space-y-2 border-t pt-5 text-sm transition ${isPlaceholderData ? "opacity-60" : ""}`}
+          >
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Subtotal</span>
-              <span>{brl(summary.subtotal)}</span>
+              <dt className="text-muted-foreground">Subtotal</dt>
+              <dd>{summary ? money(summary.subtotalCents) : "…"}</dd>
             </div>
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Entrega</span>
-              <span>
-                {delivery.fulfillmentType === "pickup" ? "Retirada grátis" : brl(summary.shipping)}
-              </span>
+              <dt className="text-muted-foreground">{pickup ? "Retirada" : "Entrega"}</dt>
+              <dd>
+                {pickup
+                  ? "Grátis"
+                  : shipping?.status === "ok" && summary
+                    ? summary.shippingCents
+                      ? money(summary.shippingCents)
+                      : "Grátis"
+                    : shipping?.status === "unavailable"
+                      ? "Indisponível neste CEP"
+                      : "Informe o CEP"}
+              </dd>
             </div>
-            {summary.discount > 0 && (
+            {summary && summary.discountCents > 0 && (
               <div className="flex justify-between text-secondary">
-                <span>Desconto {summary.coupon?.code}</span>
-                <span>-{brl(summary.discount)}</span>
+                <dt>Desconto {summary.coupon}</dt>
+                <dd>-{money(summary.discountCents)}</dd>
               </div>
             )}
             <div className="flex items-end justify-between border-t pt-4">
-              <span className="font-semibold">Total</span>
-              <span className="font-display text-2xl">{brl(summary.total)}</span>
+              <dt className="font-semibold">Total</dt>
+              <dd className="font-display text-2xl">{summary ? money(summary.totalCents) : "…"}</dd>
             </div>
-          </div>
-          <div className="mt-5 flex items-start gap-2 rounded-2xl bg-orange-soft p-3 text-xs text-charcoal/75">
-            <Truck className="mt-0.5 h-4 w-4 shrink-0 text-primary-dark" /> Entrega refrigerada em
-            toda Manaus por R$ 15 ou retirada gratuita.
-          </div>
+          </dl>
+          {isError && (
+            <p className="mt-3 text-xs text-destructive" role="alert">
+              Não foi possível conferir os preços.{" "}
+              <button type="button" className="font-bold underline" onClick={() => void refetch()}>
+                Tentar de novo
+              </button>
+            </p>
+          )}
+          {!pickup &&
+          shipping?.status === "ok" &&
+          shipping.freeAboveCents &&
+          summary &&
+          summary.shippingCents > 0 ? (
+            <p className="mt-5 flex items-start gap-2 rounded-2xl bg-orange-soft p-3 text-xs text-charcoal/75">
+              <Truck className="mt-0.5 h-4 w-4 shrink-0 text-primary-dark" /> Entrega grátis em
+              compras acima de {money(shipping.freeAboveCents)} nesta região.
+            </p>
+          ) : null}
         </aside>
       </div>
     </main>

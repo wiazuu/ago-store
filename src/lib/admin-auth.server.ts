@@ -1,8 +1,9 @@
 import "@tanstack/react-start/server-only";
 import { Algorithm, hash, verify } from "@node-rs/argon2";
-import { and, eq, gt, lt } from "drizzle-orm";
+import { and, eq, gt, lt, sql } from "drizzle-orm";
 import { adminSessions, adminUsers, auditLogs, loginLimits } from "@/db/schema";
 import { getDatabase, hasDatabase } from "@/db/client.server";
+import { allowRequest } from "@/lib/rate-limit.server";
 import {
   clientIp,
   hasSameOrigin,
@@ -22,15 +23,9 @@ export type AdminSession = {
   username: string;
   tokenHash: string;
   csrfHash: string;
+  role: "owner" | "staff";
+  permissions: string[];
 };
-
-type DevelopmentSession = AdminSession & { expiresAt: number };
-declare global {
-  var __agoDevelopmentSessions: Map<string, DevelopmentSession> | undefined;
-  var __agoDevelopmentLoginLimits: Map<string, { attempts: number; resetsAt: number }> | undefined;
-}
-const developmentSessions = (globalThis.__agoDevelopmentSessions ||= new Map());
-const developmentLimits = (globalThis.__agoDevelopmentLoginLimits ||= new Map());
 
 function cookieName(request: Request) {
   return isSecureRequest(request) ? "__Host-ago_admin_session" : "ago_admin_session";
@@ -61,11 +56,8 @@ export async function hashAdminPassword(password: string) {
 
 export async function ensureInitialAdmin() {
   const db = getDatabase();
-  const existing = await db.select({ id: adminUsers.id, email: adminUsers.email }).from(adminUsers).limit(1);
-  if (existing.length) {
-    if (!existing[0].email && process.env.ADMIN_INITIAL_EMAIL) await db.update(adminUsers).set({ email: process.env.ADMIN_INITIAL_EMAIL.trim().toLowerCase(), updatedAt: new Date() }).where(eq(adminUsers.id, existing[0].id));
-    return;
-  }
+  const [existing] = await db.select({ id: adminUsers.id }).from(adminUsers).limit(1);
+  if (existing) return;
 
   const username = process.env.ADMIN_INITIAL_USERNAME;
   const password = process.env.ADMIN_INITIAL_PASSWORD;
@@ -79,6 +71,7 @@ export async function ensureInitialAdmin() {
     username: username.trim().toLowerCase(),
     email: process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase() || null,
     passwordHash: await hashAdminPassword(password),
+    role: "owner",
   });
 }
 
@@ -86,45 +79,44 @@ function loginKey(request: Request, username: string) {
   return privacyHash(`${clientIp(request)}:${username.trim().toLowerCase()}`);
 }
 
-async function recordFailedLogin(keyHash: string) {
-  const db = getDatabase();
+/** Conta a tentativa antes de conferir a senha, para que pedidos simultâneos não escapem do limite. */
+async function takeLoginAttempt(keyHash: string) {
   const now = new Date();
-  const current = await db.select().from(loginLimits).where(eq(loginLimits.keyHash, keyHash)).limit(1);
-  const row = current[0];
-  const expired = !row || now.getTime() - row.windowStartedAt.getTime() > LOGIN_WINDOW_MS;
-  const attempts = expired ? 1 : row.attempts + 1;
-  const blockedUntil = attempts >= MAX_LOGIN_ATTEMPTS ? new Date(now.getTime() + LOGIN_WINDOW_MS) : null;
-
-  await db
+  const expired = sql`${loginLimits.windowStartedAt} <= ${new Date(now.getTime() - LOGIN_WINDOW_MS)}`;
+  const [row] = await getDatabase()
     .insert(loginLimits)
-    .values({ keyHash, attempts, windowStartedAt: expired ? now : row.windowStartedAt, blockedUntil, updatedAt: now })
+    .values({ keyHash, attempts: 1, windowStartedAt: now, updatedAt: now })
     .onConflictDoUpdate({
       target: loginLimits.keyHash,
-      set: { attempts, windowStartedAt: expired ? now : row.windowStartedAt, blockedUntil, updatedAt: now },
-    });
+      set: {
+        attempts: sql`case when ${expired} then 1 else ${loginLimits.attempts} + 1 end`,
+        windowStartedAt: sql`case when ${expired} then ${now} else ${loginLimits.windowStartedAt} end`,
+        updatedAt: now,
+      },
+    })
+    .returning({ attempts: loginLimits.attempts });
+  return row.attempts <= MAX_LOGIN_ATTEMPTS;
+}
+
+let decoyHash: Promise<string> | undefined;
+/** Usuário inexistente também custa uma conferência, para o tempo de resposta não revelar quem existe. */
+export async function verifyPassword(passwordHash: string | undefined, password: string) {
+  decoyHash ||= hashAdminPassword(randomToken());
+  const valid = await verify(passwordHash ?? (await decoyHash), password).catch(() => false);
+  return Boolean(passwordHash) && valid;
 }
 
 export async function authenticateAdmin(request: Request, username: string, password: string) {
-  if (!hasDatabase()) {
-    if (process.env.NODE_ENV === "production") throw new Error("DATABASE_URL é obrigatória em produção.");
-    const normalized = username.trim().toLowerCase(); const key = loginKey(request, normalized); const now = Date.now();
-    const limit = developmentLimits.get(key); if (limit && limit.resetsAt > now && limit.attempts >= MAX_LOGIN_ATTEMPTS) return { ok: false as const, limited: true };
-    const expectedUser = (process.env.ADMIN_INITIAL_USERNAME || process.env.ADMIN_USERNAME || "").trim().toLowerCase();
-    const expectedPassword = process.env.ADMIN_INITIAL_PASSWORD || process.env.ADMIN_PASSWORD || "";
-    const valid = Boolean(expectedUser && expectedPassword) && safeEqual(sha256(normalized), sha256(expectedUser)) && safeEqual(sha256(password), sha256(expectedPassword));
-    if (!valid) { const current = limit && limit.resetsAt > now ? limit.attempts : 0; developmentLimits.set(key, { attempts: current + 1, resetsAt: now + LOGIN_WINDOW_MS }); return { ok: false as const, limited: false }; }
-    developmentLimits.delete(key); const token = randomToken(); const csrfToken = randomToken(); const tokenHash = sha256(token); const expiresAt = new Date(now + SESSION_SECONDS * 1000);
-    developmentSessions.set(tokenHash, { userId: "development-admin", username: normalized, tokenHash, csrfHash: sha256(csrfToken), expiresAt: expiresAt.getTime() });
-    return { ok: true as const, token, csrfToken, username: normalized, expiresAt };
-  }
+  if (!hasDatabase()) throw new Error("DATABASE_URL não configurada.");
   await ensureInitialAdmin();
   const db = getDatabase();
   const normalized = username.trim().toLowerCase();
   const keyHash = loginKey(request, normalized);
-  const limit = await db.select().from(loginLimits).where(eq(loginLimits.keyHash, keyHash)).limit(1);
-  if (limit[0]?.blockedUntil && limit[0].blockedUntil > new Date()) {
+  if (
+    !allowRequest(request, "admin-login", 30, LOGIN_WINDOW_MS) ||
+    !(await takeLoginAttempt(keyHash))
+  )
     return { ok: false as const, limited: true };
-  }
 
   const users = await db
     .select()
@@ -132,11 +124,8 @@ export async function authenticateAdmin(request: Request, username: string, pass
     .where(and(eq(adminUsers.username, normalized), eq(adminUsers.active, true)))
     .limit(1);
   const user = users[0];
-  const valid = user ? await verify(user.passwordHash, password).catch(() => false) : false;
-  if (!valid || !user) {
-    await recordFailedLogin(keyHash);
+  if (!(await verifyPassword(user?.passwordHash, password)) || !user)
     return { ok: false as const, limited: false };
-  }
 
   await db.delete(loginLimits).where(eq(loginLimits.keyHash, keyHash));
   await db.delete(adminSessions).where(lt(adminSessions.expiresAt, new Date()));
@@ -166,11 +155,7 @@ export async function getAdminSession(request: Request): Promise<AdminSession | 
   const token = cookieValue(request);
   if (!token) return null;
   const tokenHash = sha256(token);
-  if (!hasDatabase()) {
-    if (process.env.NODE_ENV === "production") return null;
-    const session = developmentSessions.get(tokenHash); if (!session || session.expiresAt <= Date.now()) { developmentSessions.delete(tokenHash); return null; }
-    return session;
-  }
+  if (!hasDatabase()) return null;
   const db = getDatabase();
   const rows = await db
     .select({
@@ -178,10 +163,18 @@ export async function getAdminSession(request: Request): Promise<AdminSession | 
       username: adminUsers.username,
       tokenHash: adminSessions.tokenHash,
       csrfHash: adminSessions.csrfHash,
+      role: adminUsers.role,
+      permissions: adminUsers.permissions,
     })
     .from(adminSessions)
     .innerJoin(adminUsers, eq(adminSessions.userId, adminUsers.id))
-    .where(and(eq(adminSessions.tokenHash, tokenHash), gt(adminSessions.expiresAt, new Date()), eq(adminUsers.active, true)))
+    .where(
+      and(
+        eq(adminSessions.tokenHash, tokenHash),
+        gt(adminSessions.expiresAt, new Date()),
+        eq(adminUsers.active, true),
+      ),
+    )
     .limit(1);
   return rows[0] || null;
 }
@@ -199,9 +192,10 @@ export async function requireAdminRequest(request: Request, options?: { csrf?: b
 
 export async function destroyAdminSession(request: Request) {
   const token = cookieValue(request);
-  if (!token) return;
-  if (!hasDatabase()) { developmentSessions.delete(sha256(token)); return; }
-  await getDatabase().delete(adminSessions).where(eq(adminSessions.tokenHash, sha256(token)));
+  if (!token || !hasDatabase()) return;
+  await getDatabase()
+    .delete(adminSessions)
+    .where(eq(adminSessions.tokenHash, sha256(token)));
 }
 
 export function createAdminSessionCookie(request: Request, token: string) {

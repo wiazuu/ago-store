@@ -1,8 +1,8 @@
 import "@tanstack/react-start/server-only";
-import { and, gte, lte, ne } from "drizzle-orm";
+import { and, eq, gte, inArray, lte, notInArray, or, sql } from "drizzle-orm";
 import { deliveryCalendarDays, shopOrders } from "@/db/schema";
-import { getDatabase, hasDatabase } from "@/db/client.server";
-import { expireStalePendingOrders } from "@/lib/orders.server";
+import { getDatabase, hasDatabase, type Transaction } from "@/db/client.server";
+import { getLogistics } from "@/lib/settings.server";
 
 export type FulfillmentDay = {
   day: string;
@@ -13,10 +13,16 @@ export type FulfillmentDay = {
   available: number;
   cutoffAt: string | null;
   note: string | null;
+  /** O que a equipe abriu ou fechou, mesmo quando o dia já lotou. */
+  deliveryOpen: boolean;
+  pickupOpen: boolean;
 };
 
+/** Data ou período que deixou de estar disponível. */
+export class FulfillmentError extends Error {}
+
 const TZ = "America/Manaus";
-const dayKey = (date: Date) =>
+export const dayKey = (date: Date) =>
   new Intl.DateTimeFormat("en-CA", {
     timeZone: TZ,
     year: "numeric",
@@ -24,94 +30,62 @@ const dayKey = (date: Date) =>
     day: "2-digit",
   }).format(date);
 const addDays = (date: Date, amount: number) => new Date(date.getTime() + amount * 86_400_000);
+const weekday = (day: string) => new Date(`${day}T12:00:00Z`).getUTCDay();
 
-function defaultDay(day: string): Omit<FulfillmentDay, "reserved" | "available"> {
-  return {
-    day,
-    deliveryEnabled: true,
-    pickupEnabled: true,
-    capacity: 80,
-    cutoffAt: `${day}T00:00:00-04:00`,
-    note: null,
-  };
-}
-
-function itemCount(value: unknown) {
-  return Array.isArray(value)
-    ? value.reduce(
-        (sum, item) =>
-          sum +
-          (typeof item === "object" && item && "qty" in item
-            ? Number((item as { qty?: number }).qty) || 0
-            : 0),
-        0,
-      )
-    : 0;
-}
-
-export async function listFulfillmentDays(days = 45): Promise<FulfillmentDay[]> {
-  await expireStalePendingOrders();
-  // Dois dias completos para produção: no dia 23, a primeira opção é o dia 26.
-  const firstAvailableOffset = 3;
-  const start = dayKey(addDays(new Date(), firstAvailableOffset));
-  const end = dayKey(addDays(new Date(), days + firstAvailableOffset - 1));
-  const overrides = hasDatabase()
-    ? await getDatabase()
-        .select()
-        .from(deliveryCalendarDays)
-        .where(and(gte(deliveryCalendarDays.day, start), lte(deliveryCalendarDays.day, end)))
-    : [];
+/** Agenda de entrega e retirada. O limite diário é contado em pedidos. */
+export async function listFulfillmentDays(days?: number): Promise<FulfillmentDay[]> {
+  const settings = await getLogistics();
+  const length = days ?? settings.scheduleDays;
+  const keys = Array.from({ length }, (_, index) =>
+    dayKey(addDays(new Date(), index + settings.leadDays)),
+  );
+  const [start, end] = [keys[0], keys[keys.length - 1]];
+  const [overrides, counts] = hasDatabase()
+    ? await Promise.all([
+        getDatabase()
+          .select()
+          .from(deliveryCalendarDays)
+          .where(and(gte(deliveryCalendarDays.day, start), lte(deliveryCalendarDays.day, end))),
+        getDatabase()
+          .select({ day: shopOrders.deliveryDate, count: sql<number>`count(*)::int` })
+          .from(shopOrders)
+          .where(
+            and(
+              gte(shopOrders.deliveryDate, start),
+              lte(shopOrders.deliveryDate, end),
+              notInArray(shopOrders.status, ["cancelado", "reembolsado", "pagamento-falhou"]),
+              or(
+                inArray(shopOrders.paymentStatus, ["paid", "no_payment_required"]),
+                eq(shopOrders.status, "aguardando-pagamento"),
+              ),
+            ),
+          )
+          .groupBy(shopOrders.deliveryDate),
+      ])
+    : [[], []];
   const overrideByDay = new Map(overrides.map((row) => [row.day, row]));
-  const orders = hasDatabase()
-    ? await getDatabase()
-        .select({
-          day: shopOrders.deliveryDate,
-          items: shopOrders.items,
-          paymentStatus: shopOrders.paymentStatus,
-          updatedAt: shopOrders.updatedAt,
-        })
-        .from(shopOrders)
-        .where(
-          and(
-            gte(shopOrders.deliveryDate, start),
-            lte(shopOrders.deliveryDate, end),
-            ne(shopOrders.status, "cancelado"),
-          ),
-        )
-    : [];
-  const reserved = new Map<string, number>();
-  for (const order of orders)
-    if (
-      order.day &&
-      (order.paymentStatus === "paid" ||
-        (order.paymentStatus === "unpaid" &&
-          order.updatedAt.getTime() > Date.now() - 15 * 60 * 1000))
-    )
-      reserved.set(order.day, (reserved.get(order.day) || 0) + itemCount(order.items));
+  const reserved = new Map(counts.map((row) => [row.day, row.count]));
 
-  return Array.from({ length: days }, (_, index) =>
-    dayKey(addDays(new Date(), index + firstAvailableOffset)),
-  ).map((day) => {
-    const base = defaultDay(day);
+  return keys.map((day) => {
     const override = overrideByDay.get(day);
-    const row = override
-      ? {
-          day,
-          deliveryEnabled: override.deliveryEnabled,
-          pickupEnabled: override.pickupEnabled,
-          capacity: override.capacity,
-          cutoffAt: override.cutoffAt?.toISOString() || null,
-          note: override.note,
-        }
-      : base;
-    const used = reserved.get(day) || 0;
-    const cutoffPassed = row.cutoffAt ? new Date(row.cutoffAt).getTime() <= Date.now() : false;
+    const open = !settings.closedWeekdays.includes(weekday(day));
+    const capacity = override?.capacity ?? settings.dailyOrders;
+    const cutoffAt = override?.cutoffAt?.toISOString() ?? null;
+    const used = reserved.get(day) ?? 0;
+    const deliveryOpen = override?.deliveryEnabled ?? open;
+    const pickupOpen = override?.pickupEnabled ?? open;
+    const bookable = used < capacity && (!cutoffAt || new Date(cutoffAt).getTime() > Date.now());
     return {
-      ...row,
-      deliveryEnabled: row.deliveryEnabled && !cutoffPassed && used < row.capacity,
-      pickupEnabled: row.pickupEnabled && !cutoffPassed && used < row.capacity,
+      day,
+      capacity,
+      cutoffAt,
+      note: override?.note ?? null,
+      deliveryEnabled: settings.deliveryEnabled && deliveryOpen && bookable,
+      pickupEnabled: settings.pickupEnabled && pickupOpen && bookable,
+      deliveryOpen,
+      pickupOpen,
       reserved: used,
-      available: Math.max(0, row.capacity - used),
+      available: Math.max(0, capacity - used),
     };
   });
 }
@@ -119,53 +93,46 @@ export async function listFulfillmentDays(days = 45): Promise<FulfillmentDay[]> 
 export async function assertFulfillmentAvailable(input: {
   day: string;
   type: "delivery" | "pickup";
-  quantity: number;
-  city: string;
-  state: string;
+  window: string;
+  extraDays: number;
 }) {
-  if (
-    input.type === "delivery" &&
-    (input.city.trim().toLocaleLowerCase("pt-BR") !== "manaus" || input.state !== "AM")
-  )
-    throw new Error("As entregas estão disponíveis somente em Manaus/AM.");
-  const selected = (await listFulfillmentDays(60)).find((day) => day.day === input.day);
-  if (!selected) throw new Error("Escolha uma data disponível nos próximos 60 dias.");
-  if (input.type === "delivery" && !selected.deliveryEnabled)
-    throw new Error("A entrega não está disponível nessa data.");
+  const settings = await getLogistics();
+  if (!settings.windows.some((item) => item.id === input.window && item.active))
+    throw new FulfillmentError("Escolha um período disponível.");
+  const days = await listFulfillmentDays();
+  const index = days.findIndex((item) => item.day === input.day);
+  const selected = days[index];
+  if (!selected) throw new FulfillmentError("Escolha uma data disponível na agenda.");
+  if (input.type === "delivery" && (!selected.deliveryEnabled || index < input.extraDays))
+    throw new FulfillmentError("A entrega não está disponível nessa data para o seu CEP.");
   if (input.type === "pickup" && !selected.pickupEnabled)
-    throw new Error("A retirada não está disponível nessa data.");
-  if (input.quantity > selected.available)
-    throw new Error("Essa data atingiu a capacidade de produção. Escolha outro dia.");
+    throw new FulfillmentError("A retirada não está disponível nessa data.");
 }
 
-export async function upsertFulfillmentDay(input: {
-  day: string;
-  deliveryEnabled: boolean;
-  pickupEnabled: boolean;
-  capacity: number;
-  cutoffAt?: string | null;
-  note?: string | null;
-}) {
-  const [row] = await getDatabase()
+export async function upsertFulfillmentDay(
+  tx: Transaction,
+  input: {
+    day: string;
+    deliveryEnabled: boolean;
+    pickupEnabled: boolean;
+    capacity: number;
+    cutoffAt?: string | null;
+    note?: string | null;
+  },
+) {
+  const values = {
+    deliveryEnabled: input.deliveryEnabled,
+    pickupEnabled: input.pickupEnabled,
+    capacity: input.capacity,
+    cutoffAt: input.cutoffAt ? new Date(input.cutoffAt) : null,
+    note: input.note || null,
+  };
+  const [row] = await tx
     .insert(deliveryCalendarDays)
-    .values({
-      day: input.day,
-      deliveryEnabled: input.deliveryEnabled,
-      pickupEnabled: input.pickupEnabled,
-      capacity: input.capacity,
-      cutoffAt: input.cutoffAt ? new Date(input.cutoffAt) : null,
-      note: input.note || null,
-    })
+    .values({ day: input.day, ...values })
     .onConflictDoUpdate({
       target: deliveryCalendarDays.day,
-      set: {
-        deliveryEnabled: input.deliveryEnabled,
-        pickupEnabled: input.pickupEnabled,
-        capacity: input.capacity,
-        cutoffAt: input.cutoffAt ? new Date(input.cutoffAt) : null,
-        note: input.note || null,
-        updatedAt: new Date(),
-      },
+      set: { ...values, updatedAt: new Date() },
     })
     .returning();
   return row;

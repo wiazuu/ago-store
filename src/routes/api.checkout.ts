@@ -1,47 +1,53 @@
 import { createFileRoute } from "@tanstack/react-router";
 import type Stripe from "stripe";
 import { checkoutRequestSchema } from "@/lib/checkout-schema";
-import { buildVerifiedCheckout } from "@/lib/checkout-business";
+import { buildVerifiedCheckout, CheckoutError } from "@/lib/checkout-business";
+import { StockError } from "@/lib/inventory.server";
 import { getStripe } from "@/lib/stripe.server";
 import { allowRequest } from "@/lib/rate-limit.server";
 import { hasSameOrigin } from "@/lib/security.server";
-import { attachStripeSession, createPendingOrder } from "@/lib/orders.server";
+import {
+  abandonAttempt,
+  attachStripeSession,
+  cancelUnpaidOrder,
+  createPendingOrder,
+} from "@/lib/orders.server";
 import { getCustomerSession } from "@/lib/customer-auth.server";
-import { assertFulfillmentAvailable } from "@/lib/fulfillment.server";
+import { assertFulfillmentAvailable, FulfillmentError } from "@/lib/fulfillment.server";
 import { saveCustomerAddress } from "@/lib/customer-account.server";
 
 export const Route = createFileRoute("/api/checkout")({
   server: {
     handlers: {
       POST: async ({ request }) => {
+        let pendingOrderId: string | null = null;
         try {
           if (!hasSameOrigin(request))
             return Response.json({ error: "Origem não autorizada." }, { status: 403 });
-          if (!allowRequest(request, "checkout", 12, 10 * 60 * 1000))
+          if (!allowRequest(request, "checkout", 8, 15 * 60 * 1000))
             return Response.json(
               { error: "Muitas tentativas. Aguarde alguns minutos." },
               { status: 429 },
             );
-          const parsed = checkoutRequestSchema.safeParse(await request.json());
-          if (!parsed.success) {
+          const parsed = checkoutRequestSchema.safeParse(await request.json().catch(() => null));
+          if (!parsed.success)
             return Response.json(
               { error: "Revise os dados do pedido antes de continuar." },
               { status: 400 },
             );
-          }
 
           const payload = parsed.data;
-          const { lines, summary, orderId } = await buildVerifiedCheckout(payload);
+          const stripe = getStripe();
+          if (payload.replacesAttemptId && payload.replacesAttemptId !== payload.attemptId)
+            await abandonAttempt(payload.replacesAttemptId);
+          const { lines, summary, extraDays, orderId } = await buildVerifiedCheckout(payload);
           await assertFulfillmentAvailable({
             day: payload.delivery.scheduledDate,
             type: payload.delivery.fulfillmentType,
-            quantity: lines.reduce((sum, line) => sum + line.qty, 0),
-            city: payload.delivery.city,
-            state: payload.delivery.state,
+            window: payload.delivery.deliveryWindow,
+            extraDays,
           });
           const customerSession = await getCustomerSession(request);
-          if (payload.subscriptionInterval && !customerSession)
-            throw new Error("Entre ou crie sua conta para contratar uma assinatura.");
           if (customerSession && payload.delivery.fulfillmentType === "delivery")
             await saveCustomerAddress(customerSession.userId, {
               label: "Casa",
@@ -50,9 +56,10 @@ export const Route = createFileRoute("/api/checkout")({
               number: payload.delivery.number,
               complement: payload.delivery.complement,
               district: payload.delivery.district,
+              city: payload.delivery.city,
+              state: payload.delivery.state,
               isDefault: true,
             });
-          const stripe = getStripe();
           const origin = new URL(request.url).origin;
           const addressLine2 = [payload.delivery.complement, payload.delivery.district]
             .filter(Boolean)
@@ -65,6 +72,7 @@ export const Route = createFileRoute("/api/checkout")({
             lines,
             summary,
           });
+          pendingOrderId = orderId;
 
           const customer = await stripe.customers.create(
             {
@@ -88,14 +96,14 @@ export const Route = createFileRoute("/api/checkout")({
           );
 
           let discounts: Stripe.Checkout.SessionCreateParams.Discount[] | undefined;
-          if (summary.coupon && summary.discount > 0) {
+          if (summary.coupon && summary.discountCents > 0) {
             const stripeCoupon = await stripe.coupons.create(
               {
                 duration: "once",
-                name: `agô · ${summary.coupon.code}`,
-                amount_off: Math.round(summary.discount * 100),
+                name: `agô · ${summary.coupon}`,
+                amount_off: summary.discountCents,
                 currency: "brl",
-                metadata: { internal_coupon: summary.coupon.code, order_id: orderId },
+                metadata: { internal_coupon: summary.coupon, order_id: orderId },
               },
               { idempotencyKey: `${orderId}:coupon` },
             );
@@ -105,26 +113,13 @@ export const Route = createFileRoute("/api/checkout")({
           const shippingOption: Stripe.Checkout.SessionCreateParams.ShippingOption = {
             shipping_rate_data: {
               type: "fixed_amount",
-              fixed_amount: { amount: Math.round(summary.shipping * 100), currency: "brl" },
-              display_name:
-                summary.shipping === 0 ? "Entrega refrigerada grátis" : "Entrega refrigerada",
-              delivery_estimate: {
-                minimum: { unit: "business_day", value: 1 },
-                maximum: { unit: "business_day", value: 3 },
-              },
+              fixed_amount: { amount: summary.shippingCents, currency: "brl" },
+              display_name: summary.shippingCents === 0 ? "Entrega grátis" : "Entrega agendada",
             },
           };
-          const recurring = payload.subscriptionInterval
-            ? {
-                weekly: { interval: "week" as const },
-                monthly: { interval: "month" as const },
-                quarterly: { interval: "month" as const, interval_count: 3 },
-              }[payload.subscriptionInterval]
-            : undefined;
-
           const session = await stripe.checkout.sessions.create(
             {
-              mode: payload.subscriptionInterval ? "subscription" : "payment",
+              mode: "payment",
               locale: "pt-BR",
               customer: customer.id,
               client_reference_id: orderId,
@@ -133,15 +128,19 @@ export const Route = createFileRoute("/api/checkout")({
                 price_data: {
                   currency: "brl",
                   unit_amount: Math.round(line.unitPrice * 100),
-                  recurring,
                   product_data: {
-                    name: line.name,
-                    description: (line.selections?.length
-                      ? line.selections.map((item) => `${item.qty}x ${item.name}`).join(", ")
-                      : line.description
-                    ).slice(0, 240),
+                    name: [line.name, line.variantName].filter(Boolean).join(" · "),
+                    description:
+                      (line.components?.length
+                        ? line.components.map((item) => `${item.qty}x ${item.name}`).join(", ")
+                        : line.description
+                      ).slice(0, 240) || undefined,
                     images: line.image.startsWith("https://") ? [line.image] : undefined,
-                    metadata: { product_id: line.productId },
+                    metadata: {
+                      product_id: line.productId,
+                      variant_id: line.variantId,
+                      sku: line.sku ?? "",
+                    },
                   },
                 },
               })),
@@ -174,28 +173,14 @@ export const Route = createFileRoute("/api/checkout")({
               },
               metadata: {
                 order_id: orderId,
-                coupon: summary.coupon?.code ?? "",
+                coupon: summary.coupon ?? "",
                 delivery_cep: payload.delivery.cep.replace(/\D/g, ""),
                 delivery_notes: payload.delivery.notes.slice(0, 200),
                 fulfillment_type: payload.delivery.fulfillmentType,
                 scheduled_date: payload.delivery.scheduledDate,
                 delivery_window: payload.delivery.deliveryWindow,
-                subscription_interval: payload.subscriptionInterval || "",
               },
-              payment_intent_data: payload.subscriptionInterval
-                ? undefined
-                : {
-                    metadata: { order_id: orderId, source: "ago_store" },
-                  },
-              subscription_data: payload.subscriptionInterval
-                ? {
-                    metadata: {
-                      order_id: orderId,
-                      source: "ago_store",
-                      subscription_interval: payload.subscriptionInterval,
-                    },
-                  }
-                : undefined,
+              payment_intent_data: { metadata: { order_id: orderId, source: "ago_store" } },
             },
             { idempotencyKey: `${orderId}:session` },
           );
@@ -204,12 +189,32 @@ export const Route = createFileRoute("/api/checkout")({
           await attachStripeSession(orderId, session.id);
           return Response.json({ url: session.url, orderId });
         } catch (error) {
-          const message =
-            error instanceof Error ? error.message : "Não foi possível iniciar o pagamento.";
-          const safeMessage = message.includes("STRIPE_SECRET_KEY")
-            ? "O pagamento Stripe ainda não foi configurado neste ambiente."
-            : message;
-          return Response.json({ error: safeMessage }, { status: 400 });
+          // Sem página de pagamento não há pedido: devolve estoque e cupom na hora.
+          if (pendingOrderId)
+            await cancelUnpaidOrder(pendingOrderId, {
+              note: "Não foi possível abrir o pagamento",
+              paymentStatus: "failed",
+            }).catch((reason) => console.error("ago.checkout.rollback_failed", reason));
+          if (error instanceof CheckoutError || error instanceof StockError) {
+            const code = error instanceof StockError ? "cart_changed" : error.code;
+            return Response.json(
+              { error: error.message, code },
+              { status: code === "invalid" ? 400 : 409 },
+            );
+          }
+          const message = error instanceof Error ? error.message : "";
+          if (message.includes("STRIPE_SECRET_KEY"))
+            return Response.json(
+              { error: "O pagamento ainda não foi configurado neste ambiente." },
+              { status: 503 },
+            );
+          if (error instanceof FulfillmentError)
+            return Response.json({ error: message, code: "schedule" }, { status: 409 });
+          console.error("ago.checkout.failed", error);
+          return Response.json(
+            { error: "Não foi possível abrir o pagamento. Tente novamente." },
+            { status: 502 },
+          );
         }
       },
     },

@@ -5,42 +5,21 @@ import {
   createRootRouteWithContext,
   useRouter,
   useRouterState,
+  type ErrorComponentProps,
   HeadContent,
   Scripts,
 } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
-import type { ReactNode } from "react";
-import { useRef } from "react";
+import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
-import { Header } from "../components/shop/Header";
-import { Footer } from "../components/shop/Footer";
+import { AppearanceStyle } from "../components/AppearanceStyle";
 import { CartDrawer } from "../components/shop/CartDrawer";
-import { AppearanceSync } from "../components/AppearanceSync";
-import { PublicContentSync } from "../components/PublicContentSync";
-import { PublicContentProvider } from "../components/PublicContentProvider";
-import { useAdminStore, type PublicAdminData } from "../store/admin-store";
-
-type InitialPublicContent = {
-  data: PublicAdminData;
-  updatedAt: string;
-};
-
-const getInitialPublicContent = createServerFn({ method: "GET" }).handler(
-  async (): Promise<InitialPublicContent | null> => {
-    try {
-      const { publicAdminContent, readAdminContent } = await import("../lib/admin-content.server");
-      const stored = await readAdminContent();
-      return {
-        data: publicAdminContent(stored.data),
-        updatedAt: stored.updatedAt,
-      };
-    } catch (error) {
-      console.error("Falha ao carregar o conteudo publico inicial.", error);
-      return null;
-    }
-  },
-);
+import { Footer } from "../components/shop/Footer";
+import { Header } from "../components/shop/Header";
+import { useFreshContent } from "../hooks/use-store-content";
+import { absoluteUrl } from "../lib/seo";
+import { loadShell } from "../lib/store.functions";
+import { useShopStore } from "../store/shop-store";
 
 function NotFoundComponent() {
   return (
@@ -64,7 +43,7 @@ function NotFoundComponent() {
   );
 }
 
-function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
+function ErrorComponent({ error, reset }: ErrorComponentProps) {
   console.error(error);
   const router = useRouter();
   return (
@@ -99,32 +78,43 @@ function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
 }
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
-  loader: () => getInitialPublicContent(),
-  head: () => ({
-    meta: [
-      { charSet: "utf-8" },
-      { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "agô" },
-      {
-        name: "description",
-        content: "Loja oficial agô.",
-      },
-      { property: "og:title", content: "agô" },
-      { property: "og:description", content: "Loja oficial agô." },
-      { property: "og:type", content: "website" },
-      { name: "twitter:card", content: "summary_large_image" },
-    ],
-    links: [
-      { rel: "stylesheet", href: appCss },
-      { rel: "icon", href: "/ago-mark.svg", type: "image/svg+xml" },
-      { rel: "preconnect", href: "https://fonts.googleapis.com" },
-      { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
-      {
-        rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Nunito+Sans:opsz,wght@6..12,700;6..12,800;6..12,900;6..12,1000&display=swap",
-      },
-    ],
-  }),
+  loader: () => loadShell(),
+  staleTime: 60_000,
+  head: ({ loaderData }) => {
+    const name = loaderData?.appearance.brandName || "agô";
+    const title = loaderData?.home.seoTitle || name;
+    const description =
+      loaderData?.home.seoDescription || loaderData?.appearance.slogan || `Loja oficial ${name}.`;
+    const siteUrl = loaderData?.siteUrl ?? "";
+    return {
+      meta: [
+        { charSet: "utf-8" },
+        { name: "viewport", content: "width=device-width, initial-scale=1" },
+        { title },
+        { name: "description", content: description },
+        { name: "theme-color", content: "#f5a623" },
+        { property: "og:site_name", content: name },
+        { property: "og:locale", content: "pt_BR" },
+        { property: "og:title", content: title },
+        { property: "og:description", content: description },
+        { property: "og:type", content: "website" },
+        { property: "og:image", content: absoluteUrl(siteUrl, "/icon.png") },
+        { name: "twitter:card", content: "summary_large_image" },
+      ],
+      links: [
+        { rel: "stylesheet", href: appCss },
+        loaderData?.appearance.faviconUrl
+          ? { rel: "icon", href: loaderData.appearance.faviconUrl }
+          : { rel: "icon", href: "/ago-mark.svg", type: "image/svg+xml" },
+        { rel: "preconnect", href: "https://fonts.googleapis.com" },
+        { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
+        {
+          rel: "stylesheet",
+          href: "https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Nunito+Sans:opsz,wght@6..12,700;6..12,800;6..12,900;6..12,1000&display=swap",
+        },
+      ],
+    };
+  },
   shellComponent: RootShell,
   component: RootComponent,
   notFoundComponent: NotFoundComponent,
@@ -147,33 +137,25 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
-  const initialPublicContent = Route.useLoaderData();
-  const appliedInitialVersion = useRef<string | null>(null);
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { appearance } = Route.useLoaderData();
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
   const isAdmin = pathname.startsWith("/central-agons-92x");
   const isAuth = ["/login", "/cadastro", "/esqueci-senha", "/redefinir-senha"].some((path) =>
     pathname.startsWith(path),
   );
   const showChrome = !isAdmin && !isAuth;
-
-  // Populate the public store before Header, Outlet and Footer render. This keeps
-  // the server HTML and the first browser paint on the published database state,
-  // instead of briefly showing the empty-store fallback while the API request runs.
-  if (initialPublicContent && appliedInitialVersion.current !== initialPublicContent.updatedAt) {
-    useAdminStore.getState().applyPublicData(initialPublicContent.data);
-    appliedInitialVersion.current = initialPublicContent.updatedAt;
-  }
+  useFreshContent(showChrome);
+  useEffect(() => void useShopStore.persist.rehydrate(), []);
 
   return (
     <QueryClientProvider client={queryClient}>
-      <PublicContentProvider data={initialPublicContent?.data ?? null}>
-        <AppearanceSync />
-        <PublicContentSync enabled={showChrome} />
-        {showChrome && <Header />}
+      <AppearanceStyle appearance={appearance} />
+      {showChrome && <Header />}
+      <div id="conteudo">
         <Outlet />
-        {showChrome && <Footer />}
-        {showChrome && <CartDrawer />}
-      </PublicContentProvider>
+      </div>
+      {showChrome && <Footer />}
+      {showChrome && <CartDrawer />}
     </QueryClientProvider>
   );
 }

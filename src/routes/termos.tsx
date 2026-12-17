@@ -1,30 +1,34 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { useInstitutional } from "@/store/admin-store";
-export const Route = createFileRoute("/termos")({ component: Terms });
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { InfoPage } from "@/components/shop/InfoPage";
+import { useStoreContent } from "@/hooks/use-store-content";
+
+export const Route = createFileRoute("/termos")({
+  head: () => ({ meta: [{ title: "Termos de uso e compra | agô" }] }),
+  component: Terms,
+});
+
 function Terms() {
-  const content = useInstitutional();
+  const { institutional } = useStoreContent();
   return (
-    <main className="container-page py-12 sm:py-20">
-      <article className="mx-auto max-w-3xl rounded-3xl border bg-card p-6 sm:p-10">
-        <p className="section-kicker">Transparência</p>
-        <h1 className="font-display text-4xl">Termos de uso e compra</h1>
-        <div className="mt-7 space-y-4 text-sm leading-7 text-muted-foreground">
-          <p>
-            Ao concluir um pedido, o cliente confirma que revisou os itens, dados de contato, forma
-            de recebimento, endereço, data e período escolhidos.
-          </p>
-          <p>
-            Os produtos são preparados por encomenda. Alterações e cancelamentos dependem do prazo
-            de corte e do estágio de produção indicado na política de entrega.
-          </p>
-          <p>
-            Informações nutricionais podem variar conforme ingredientes e porcionamento. Pessoas com
-            alergias devem consultar os alergênicos de cada prato e falar com a equipe sobre risco
-            de contaminação cruzada.
-          </p>
-          {content.terms && <p>{content.terms}</p>}
-        </div>
-      </article>
-    </main>
+    <InfoPage kicker="Transparência" title="Termos de uso e compra">
+      <p>
+        Ao concluir um pedido, o cliente confirma que revisou os itens, dados de contato, forma de
+        recebimento, endereço, data e período escolhidos.
+      </p>
+      <p>
+        Preços e disponibilidade são conferidos no momento do pagamento. Alterações e cancelamentos
+        seguem as condições da{" "}
+        <Link to="/entregas" className="font-semibold text-primary-dark hover:underline">
+          política de entrega
+        </Link>
+        .
+      </p>
+      <p>
+        As imagens são ilustrativas e as embalagens podem mudar conforme o fabricante. Pessoas com
+        alergias devem consultar os alergênicos na página e no rótulo de cada produto antes de
+        consumir.
+      </p>
+      {institutional.terms && <p className="whitespace-pre-line">{institutional.terms}</p>}
+    </InfoPage>
   );
 }

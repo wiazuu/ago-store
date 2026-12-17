@@ -11,7 +11,7 @@ import {
 import { hasSameOrigin } from "@/lib/security.server";
 
 const actionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("favorite"), productId: z.string().min(1).max(100) }),
+  z.object({ action: z.literal("favorite"), productId: z.string().uuid() }),
   z.object({
     action: z.literal("profile"),
     name: z.string().trim().min(2).max(120),
@@ -26,12 +26,18 @@ const actionSchema = z.discriminatedUnion("action", [
     number: z.string().trim().min(1).max(20),
     complement: z.string().trim().max(80).optional(),
     district: z.string().trim().min(2).max(80),
+    city: z.string().trim().min(2).max(80),
+    state: z
+      .string()
+      .trim()
+      .length(2)
+      .transform((value) => value.toUpperCase()),
     isDefault: z.boolean().optional(),
   }),
   z.object({
     action: z.literal("subscription"),
     id: z.string().uuid(),
-    status: z.enum(["active", "paused", "cancelled"]),
+    status: z.enum(["paused", "cancelled"]),
   }),
 ]);
 

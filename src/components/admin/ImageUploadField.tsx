@@ -3,6 +3,7 @@ import { ImagePlus, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { adminCsrf } from "@/lib/admin-client";
 
 type Props = {
   label?: string;
@@ -11,15 +12,6 @@ type Props = {
   help?: string;
   maxDimension?: number;
 };
-
-function readAsDataUrl(file: Blob) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Não foi possível ler a imagem."));
-    reader.readAsDataURL(file);
-  });
-}
 
 function loadImage(source: string) {
   return new Promise<HTMLImageElement>((resolve, reject) => {
@@ -50,14 +42,21 @@ async function optimizeImage(file: File, maxDimension: number) {
       quality -= 0.08;
     } while (blob && blob.size > 420_000 && quality >= 0.44);
     if (!blob) throw new Error("Não foi possível converter a imagem.");
-    if (blob.size > 650_000) throw new Error("A imagem ficou grande demais. Escolha outra com menos detalhes.");
+    if (blob.size > 650_000)
+      throw new Error("A imagem ficou grande demais. Escolha outra com menos detalhes.");
     return blob;
   } finally {
     URL.revokeObjectURL(originalUrl);
   }
 }
 
-export function ImageUploadField({ label = "Imagem", value, onChange, help, maxDimension = 1400 }: Props) {
+export function ImageUploadField({
+  label = "Imagem",
+  value,
+  onChange,
+  help,
+  maxDimension = 1400,
+}: Props) {
   const inputId = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -72,27 +71,71 @@ export function ImageUploadField({ label = "Imagem", value, onChange, help, maxD
       form.append("file", optimized, `${file.name.replace(/\.[^.]+$/, "") || "imagem"}.webp`);
       const response = await fetch("/api/media", {
         method: "POST",
-        headers: { "x-csrf-token": sessionStorage.getItem("ago-admin-csrf") || "" },
+        headers: { "x-csrf-token": adminCsrf.get() },
         body: form,
       });
-      const payload = (await response.json().catch(() => null)) as { url?: string; error?: string } | null;
-      if (!response.ok || !payload?.url) throw new Error(payload?.error || "Não foi possível enviar a imagem.");
+      const payload = (await response.json().catch(() => null)) as {
+        url?: string;
+        error?: string;
+      } | null;
+      if (!response.ok || !payload?.url)
+        throw new Error(payload?.error || "Não foi possível enviar a imagem.");
       onChange(payload.url);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Falha ao processar imagem.");
+    } finally {
+      setBusy(false);
     }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "Falha ao processar imagem."); }
-    finally { setBusy(false); }
   };
 
   return (
     <div className="space-y-2">
       <Label htmlFor={inputId}>{label}</Label>
-      {value && <div className="relative aspect-[16/9] max-h-52 overflow-hidden rounded-2xl border bg-muted"><img src={value} alt="Prévia" className="h-full w-full object-cover" /><Button type="button" size="icon" variant="destructive" className="absolute right-2 top-2" aria-label="Remover imagem" onClick={() => onChange("")}><Trash2 className="h-4 w-4" /></Button></div>}
-      <div className="flex flex-col gap-2 sm:flex-row">
-        <label htmlFor={inputId} className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-md border bg-background px-4 text-sm font-bold hover:bg-muted">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImagePlus className="h-4 w-4" />}{busy ? "Otimizando..." : "Enviar arquivo"}</label>
-        <Input value={value.startsWith("data:") ? "Imagem antiga incorporada" : value} onChange={(event) => onChange(event.target.value)} placeholder="ou cole uma URL https://" disabled={value.startsWith("data:")} />
+      {value && (
+        <div className="relative aspect-[16/9] max-h-52 overflow-hidden rounded-2xl border bg-muted">
+          <img src={value} alt="Prévia" className="h-full w-full object-cover" />
+          <Button
+            type="button"
+            size="icon"
+            variant="destructive"
+            className="absolute right-2 top-2"
+            aria-label="Remover imagem"
+            onClick={() => onChange("")}
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <label
+          htmlFor={inputId}
+          className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md border bg-background px-4 text-sm font-bold hover:bg-muted"
+        >
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImagePlus className="h-4 w-4" />}
+          {busy ? "Otimizando..." : "Enviar arquivo"}
+        </label>
+        <Input
+          value={value.startsWith("data:") ? "Imagem antiga incorporada" : value}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder="ou cole uma URL https://"
+          className="min-w-44 flex-1"
+          disabled={value.startsWith("data:")}
+        />
       </div>
-      <input id={inputId} type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" disabled={busy} onChange={(event) => { void upload(event.target.files?.[0]); event.currentTarget.value = ""; }} />
-      <p className="text-xs text-muted-foreground">{help || "JPG, PNG ou WebP. A imagem é comprimida e armazenada como arquivo no PostgreSQL/Neon."}</p>
+      <input
+        id={inputId}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        className="sr-only"
+        disabled={busy}
+        onChange={(event) => {
+          void upload(event.target.files?.[0]);
+          event.currentTarget.value = "";
+        }}
+      />
+      <p className="text-xs text-muted-foreground">
+        {help || "JPG, PNG ou WebP. A imagem é reduzida antes do envio."}
+      </p>
       {error && <p className="text-xs font-semibold text-destructive">{error}</p>}
     </div>
   );

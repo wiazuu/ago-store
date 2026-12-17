@@ -1,137 +1,110 @@
 import { createFileRoute, Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
-import {
-  BarChart3,
-  Boxes,
-  CalendarDays,
-  ChefHat,
-  FileText,
-  Home,
-  Image,
-  LayoutDashboard,
-  LogOut,
-  Package,
-  Palette,
-  ShoppingCart,
-  Tags,
-  Target,
-  Ticket,
-  Store,
-  Truck,
-  Users,
-} from "lucide-react";
-import type { LucideIcon } from "lucide-react";
-import { AdminPublishButton } from "@/components/admin/AdminPublishButton";
-import { useAppearance } from "@/store/admin-store";
-import { useShopStore } from "@/store/shop-store";
-import { useAdminStore, type AdminData } from "@/store/admin-store";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { LoaderCircle, LogOut } from "lucide-react";
+import { useEffect } from "react";
+import { adminNav, type NavItem } from "@/components/admin/navigation";
+import { Toaster } from "@/components/ui/sonner";
+import { useStoreContent } from "@/hooks/use-store-content";
+import { adminCsrf, SESSION_EXPIRED } from "@/lib/admin-client";
+import { canAccess, type AdminIdentity } from "@/lib/permissions";
 
-export const Route = createFileRoute("/central-agons-92x")({ component: AdminLayout });
+export const Route = createFileRoute("/central-agons-92x")({
+  ssr: false,
+  head: () => ({
+    meta: [{ title: "Central de gestão" }, { name: "robots", content: "noindex, nofollow" }],
+  }),
+  component: AdminLayout,
+});
 
-type AdminPath =
-  | "/central-agons-92x"
-  | "/central-agons-92x/home"
-  | "/central-agons-92x/produtos"
-  | "/central-agons-92x/categorias"
-  | "/central-agons-92x/objetivos"
-  | "/central-agons-92x/kits"
-  | "/central-agons-92x/pedidos"
-  | "/central-agons-92x/banners"
-  | "/central-agons-92x/cupons"
-  | "/central-agons-92x/conteudo"
-  | "/central-agons-92x/aparencia"
-  | "/central-agons-92x/emporio"
-  | "/central-agons-92x/calendario"
-  | "/central-agons-92x/logistica"
-  | "/central-agons-92x/producao"
-  | "/central-agons-92x/clientes"
-  | "/central-agons-92x/relatorios";
-type NavItem = { to: AdminPath; label: string; icon: LucideIcon; exact?: boolean };
-const NAV: NavItem[] = [
-  { to: "/central-agons-92x", label: "Visão geral", icon: LayoutDashboard, exact: true },
-  { to: "/central-agons-92x/home", label: "Página inicial", icon: Home },
-  { to: "/central-agons-92x/produtos", label: "Refeições", icon: Package },
-  { to: "/central-agons-92x/emporio", label: "Empório", icon: Store },
-  { to: "/central-agons-92x/categorias", label: "Categorias", icon: Tags },
-  { to: "/central-agons-92x/objetivos", label: "Objetivos", icon: Target },
-  { to: "/central-agons-92x/kits", label: "Kits", icon: Boxes },
-  { to: "/central-agons-92x/pedidos", label: "Pedidos", icon: ShoppingCart },
-  { to: "/central-agons-92x/calendario", label: "Calendário", icon: CalendarDays },
-  { to: "/central-agons-92x/logistica", label: "Logística", icon: Truck },
-  { to: "/central-agons-92x/producao", label: "Produção", icon: ChefHat },
-  { to: "/central-agons-92x/clientes", label: "Clientes", icon: Users },
-  { to: "/central-agons-92x/relatorios", label: "Relatórios", icon: BarChart3 },
-  { to: "/central-agons-92x/banners", label: "Banners", icon: Image },
-  { to: "/central-agons-92x/cupons", label: "Cupons", icon: Ticket },
-  { to: "/central-agons-92x/conteudo", label: "Textos e contato", icon: FileText },
-  { to: "/central-agons-92x/aparencia", label: "Marca e aparência", icon: Palette },
-];
+const base = "/central-agons-92x";
+const publicPages = ["entrar", "esqueci-senha", "redefinir-senha"].map((page) => `${base}/${page}`);
+type Session = AdminIdentity & { authenticated: boolean; username: string };
 
 function AdminLayout() {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const authed = useShopStore((state) => state.adminAuthed);
-  const setAdmin = useShopStore((state) => state.setAdminAuth);
+  return (
+    <>
+      <Toaster position="top-right" richColors closeButton />
+      {publicPages.includes(pathname) ? <Outlet /> : <AdminShell pathname={pathname} />}
+    </>
+  );
+}
+
+const allows = (session: Session, item: NavItem) =>
+  item.areas === "owner"
+    ? session.role === "owner"
+    : item.areas.some((area) => canAccess(session, area));
+
+function AdminShell({ pathname }: { pathname: string }) {
+  const { appearance } = useStoreContent();
   const navigate = useNavigate();
-  const appearance = useAppearance();
-  const loginPage = [
-    "/central-agons-92x/entrar",
-    "/central-agons-92x/esqueci-senha",
-    "/central-agons-92x/redefinir-senha",
-  ].includes(pathname);
-  const [hydrated, setHydrated] = useState(false);
-  const [contentReady, setContentReady] = useState(false);
+  const client = useQueryClient();
+  const { data: session, isError } = useQuery({
+    queryKey: ["admin-session"],
+    queryFn: async () => {
+      const response = await fetch("/api/admin-session", { cache: "no-store" });
+      if (!response.ok) throw new Error("session");
+      return (await response.json()) as Session;
+    },
+    staleTime: 5 * 60_000,
+  });
+  const signedOut = session?.authenticated === false;
 
   useEffect(() => {
-    const persistence = useShopStore.persist;
-    if (!persistence) {
-      setHydrated(true);
-      return;
-    }
-    const unsubscribe = persistence.onFinishHydration(() => setHydrated(true));
-    setHydrated(persistence.hasHydrated());
-    return unsubscribe;
-  }, []);
+    const leave = () => {
+      client.removeQueries({ queryKey: ["admin"] });
+      client.removeQueries({ queryKey: ["admin-session"] });
+      void navigate({ to: "/central-agons-92x/entrar", ignoreBlocker: true });
+    };
+    if (signedOut) leave();
+    window.addEventListener(SESSION_EXPIRED, leave);
+    return () => window.removeEventListener(SESSION_EXPIRED, leave);
+  }, [client, navigate, signedOut]);
 
+  // Com muitos itens, o da página aberta pode nascer fora da área visível do menu.
   useEffect(() => {
-    if (!hydrated || loginPage) return;
-    setContentReady(false);
-    void fetch("/api/admin-session", { cache: "no-store" })
-      .then((response) => response.json())
-      .then((session: { authenticated?: boolean }) => {
-        if (!session.authenticated) {
-          setAdmin(false);
-          navigate({ to: "/central-agons-92x/entrar" });
-          return;
-        }
-        setAdmin(true);
-        return fetch("/api/admin-state", { cache: "no-store" })
-          .then((response) => response.json())
-          .then((payload: { data?: AdminData }) => {
-            if (!payload.data) throw new Error("Conteúdo do banco não foi carregado.");
-            useAdminStore.getState().replaceData(payload.data);
-            localStorage.removeItem("ago-admin-v1");
-            setContentReady(true);
-          });
-      })
-      .catch(() => navigate({ to: "/central-agons-92x/entrar" }));
-  }, [hydrated, loginPage, navigate, setAdmin]);
+    for (const link of document.querySelectorAll<HTMLElement>(
+      'nav[aria-label="Painel"] [aria-current="page"]',
+    ))
+      link.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [pathname, session]);
 
-  if (loginPage) return <Outlet />;
-  if (!hydrated || !authed || !contentReady) return null;
+  if (isError)
+    return (
+      <main className="grid min-h-screen place-items-center p-6 text-center">
+        <p role="alert">Sem conexão com o servidor. Atualize a página para tentar de novo.</p>
+      </main>
+    );
+  if (!session?.authenticated)
+    return (
+      <main className="grid min-h-screen place-items-center" aria-busy>
+        <LoaderCircle className="h-8 w-8 animate-spin text-primary" />
+      </main>
+    );
+
+  const groups = adminNav
+    .map((group) => ({ ...group, items: group.items.filter((item) => allows(session, item)) }))
+    .filter((group) => group.items.length);
+  const isActive = (item: NavItem) =>
+    item.to === base
+      ? pathname === base
+      : pathname === item.to || pathname.startsWith(`${item.to}/`);
+  const items = groups.flatMap((group) => group.items);
+  const current = adminNav.flatMap((group) => group.items).find(isActive);
+  const allowed = !current || allows(session, current);
 
   const logout = async () => {
     await fetch("/api/admin-session", {
       method: "DELETE",
-      headers: { "x-csrf-token": sessionStorage.getItem("ago-admin-csrf") || "" },
+      headers: { "x-csrf-token": adminCsrf.get() },
     }).catch(() => undefined);
-    sessionStorage.removeItem("ago-admin-csrf");
-    setAdmin(false);
-    navigate({ to: "/" });
+    adminCsrf.clear();
+    window.location.assign("/");
   };
 
   return (
     <div className="flex min-h-screen bg-muted/30">
-      <aside className="hidden w-64 flex-col bg-sidebar text-sidebar-foreground lg:flex">
+      <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col bg-sidebar text-sidebar-foreground lg:flex">
         <div className="border-b border-sidebar-border p-6">
           <div className="inline-flex rounded-xl bg-primary px-3 py-1.5 font-display text-2xl text-primary-foreground">
             {appearance.logoText}
@@ -140,70 +113,91 @@ function AdminLayout() {
             Central de gestão
           </div>
         </div>
-        <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-          {NAV.map((item) => {
-            const active = item.exact ? pathname === item.to : pathname.startsWith(item.to);
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition ${active ? "bg-sidebar-accent-active text-primary" : "hover:bg-sidebar-accent"}`}
-              >
-                <item.icon className="h-4 w-4" />
-                {item.label}
-              </Link>
-            );
-          })}
+        <nav className="flex-1 overflow-y-auto p-3" aria-label="Painel">
+          {groups.map((group) => (
+            <div key={group.group} className="mb-4 space-y-0.5">
+              {group.group && (
+                <div className="px-3 pb-1 text-[11px] font-bold uppercase tracking-wider text-sidebar-foreground/60">
+                  {group.group}
+                </div>
+              )}
+              {group.items.map((item) => (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  aria-current={isActive(item) ? "page" : undefined}
+                  className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition ${isActive(item) ? "bg-sidebar-accent-active text-primary" : "hover:bg-sidebar-accent"}`}
+                >
+                  <item.icon className="h-4 w-4 shrink-0" />
+                  {item.label}
+                </Link>
+              ))}
+            </div>
+          ))}
         </nav>
         <div className="border-t border-sidebar-border p-3">
+          <div className="truncate px-3 pb-1 text-xs text-sidebar-foreground/60">
+            {session.username}
+          </div>
           <button
-            onClick={logout}
+            type="button"
+            onClick={() => void logout()}
             className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm hover:bg-sidebar-accent"
           >
-            <LogOut className="h-4 w-4" />
-            Sair
+            <LogOut className="h-4 w-4" /> Sair
           </button>
         </div>
       </aside>
+
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b bg-card/95 px-4 py-3 backdrop-blur-xl sm:px-6 sm:py-4">
-          <div>
-            <div className="text-xs text-muted-foreground">
-              {NAV.find((item) =>
-                item.exact ? pathname === item.to : pathname.startsWith(item.to),
-              )?.label || "Administração"}
-            </div>
-            <div className="font-display text-lg sm:text-xl">Painel {appearance.brandName}</div>
-          </div>
-          <div className="flex items-center gap-2">
-            <a
-              href="/"
-              target="_blank"
-              rel="noreferrer"
-              className="hidden text-sm text-muted-foreground hover:text-primary sm:block"
-            >
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b bg-card/95 px-4 py-3 backdrop-blur-xl sm:px-6 lg:py-4">
+          <div className="font-display text-lg sm:text-xl">Painel {appearance.brandName}</div>
+          <div className="flex items-center gap-4 text-sm text-muted-foreground">
+            <a href="/" target="_blank" rel="noreferrer" className="hover:text-primary-dark">
               Ver loja →
             </a>
-            <AdminPublishButton enabled={contentReady} />
+            <button
+              type="button"
+              onClick={() => void logout()}
+              aria-label="Sair"
+              className="lg:hidden"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           </div>
         </header>
-        <nav className="scrollbar-none flex gap-1 overflow-x-auto border-b bg-card px-3 py-2 lg:hidden">
-          {NAV.map((item) => {
-            const active = item.exact ? pathname === item.to : pathname.startsWith(item.to);
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold ${active ? "bg-secondary text-secondary-foreground" : "bg-muted text-foreground"}`}
-              >
-                <item.icon className="h-3.5 w-3.5" />
-                {item.label}
-              </Link>
-            );
-          })}
+        <nav
+          className="scrollbar-none flex gap-1 overflow-x-auto border-b bg-card px-3 py-2 lg:hidden"
+          aria-label="Painel"
+        >
+          {items.map((item) => (
+            <Link
+              key={item.to}
+              to={item.to}
+              aria-current={isActive(item) ? "page" : undefined}
+              className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-2 text-xs font-bold ${isActive(item) ? "bg-secondary text-secondary-foreground" : "bg-muted text-foreground"}`}
+            >
+              <item.icon className="h-3.5 w-3.5" />
+              {item.label}
+            </Link>
+          ))}
         </nav>
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          <Outlet />
+        <main className="flex-1 p-4 sm:p-6">
+          {allowed ? (
+            <Outlet />
+          ) : (
+            <div className="rounded-3xl border border-dashed bg-card p-10 text-center">
+              <h1 className="font-display text-2xl">Seu acesso não inclui esta área</h1>
+              <p className="mt-2 text-sm text-muted-foreground">
+                Peça a permissão a quem administra os usuários do painel.
+              </p>
+              {items[0] && (
+                <Link to={items[0].to} className="mt-4 inline-block font-bold text-primary-dark">
+                  Ir para {items[0].label} →
+                </Link>
+              )}
+            </div>
+          )}
         </main>
       </div>
     </div>

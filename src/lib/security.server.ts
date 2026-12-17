@@ -24,8 +24,24 @@ export function clientIp(request: Request) {
   );
 }
 
+/** Segredo que assina links e protege identificadores. Produção não funciona com valor padrão. */
+export function serverSecret() {
+  const secret = process.env.AUTH_PEPPER || process.env.SESSION_SECRET;
+  if (secret) return secret;
+  if (process.env.NODE_ENV === "production") throw new Error("Configure AUTH_PEPPER.");
+  return "ago-dev-only";
+}
+
+/** Endereço usado em links de e-mail. Em produção nunca vem do pedido, que pode ser forjado. */
+export function siteUrl(request: Request) {
+  const configured = process.env.PUBLIC_SITE_URL;
+  if (!configured && process.env.NODE_ENV === "production")
+    throw new Error("Configure PUBLIC_SITE_URL.");
+  return (configured || new URL(request.url).origin).replace(/\/$/, "");
+}
+
 export function privacyHash(value: string) {
-  return sha256(`${process.env.AUTH_PEPPER || process.env.SESSION_SECRET || "ago-dev-only"}:${value}`);
+  return sha256(`${serverSecret()}:${value}`);
 }
 
 export function isSecureRequest(request: Request) {
@@ -41,19 +57,13 @@ export function hasSameOrigin(request: Request) {
   if (!origin) return false;
   try {
     const normalized = new URL(origin).origin;
-    return normalized === new URL(request.url).origin ||
-      Boolean(process.env.PUBLIC_SITE_URL && normalized === new URL(process.env.PUBLIC_SITE_URL).origin);
+    return (
+      normalized === new URL(request.url).origin ||
+      Boolean(
+        process.env.PUBLIC_SITE_URL && normalized === new URL(process.env.PUBLIC_SITE_URL).origin,
+      )
+    );
   } catch {
     return false;
   }
-}
-
-export function productionSecretsAreValid() {
-  if (process.env.NODE_ENV !== "production") return true;
-  return Boolean(
-    process.env.DATABASE_URL &&
-      process.env.AUTH_PEPPER &&
-      process.env.ADMIN_INITIAL_USERNAME &&
-      process.env.ADMIN_INITIAL_PASSWORD,
-  );
 }

@@ -1,4 +1,5 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { z } from "zod";
 import { useCallback, useEffect, useState } from "react";
 import {
   CalendarDays,
@@ -7,7 +8,6 @@ import {
   MapPin,
   PackageCheck,
   Pause,
-  Play,
   RotateCcw,
   UserRound,
 } from "lucide-react";
@@ -15,15 +15,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useShopStore } from "@/store/shop-store";
-import { brl } from "@/lib/format";
+import { ProductGrid } from "@/components/shop/ProductCard";
+import type { CartQuote } from "@/lib/checkout-business";
+import type { ProductCardData } from "@/lib/catalog-types";
+import { money } from "@/lib/format";
+import { isPaid, orderStatusLabel, orderSteps, currentStatus } from "@/lib/order-status";
 
 type OrderItem = {
-  productId: string;
+  variantId?: string;
   name: string;
-  image: string;
+  variantName?: string;
   qty: number;
-  unitPrice: number;
-  selections?: { productId: string; name: string; qty: number }[];
 };
 type Order = {
   id: string;
@@ -43,6 +45,7 @@ type Account = {
     phone: string | null;
     loyaltyPoints: number;
     referralCode: string | null;
+    emailVerifiedAt: string | null;
   };
   orders: Order[];
   addresses: {
@@ -51,9 +54,11 @@ type Account = {
     street: string;
     number: string;
     district: string;
+    city: string;
     isDefault: boolean;
   }[];
-  favorites: { productId: string }[];
+  favorites: ProductCardData[];
+  histories: { orderId: string; status: string; createdAt: string }[];
   subscriptions: {
     id: string;
     kitId: string;
@@ -63,12 +68,25 @@ type Account = {
   }[];
 };
 
-export const Route = createFileRoute("/minha-conta")({ component: CustomerAccount });
+export const Route = createFileRoute("/minha-conta")({
+  validateSearch: z.object({ email: z.string().optional() }),
+  head: () => ({
+    meta: [{ title: "Minha conta | agô" }, { name: "robots", content: "noindex" }],
+  }),
+  component: CustomerAccount,
+});
 function CustomerAccount() {
   const [account, setAccount] = useState<Account | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<"orders" | "profile" | "favorites" | "subscriptions">("orders");
-  const [message, setMessage] = useState("");
+  const { email: emailResult } = Route.useSearch();
+  const [message, setMessage] = useState(
+    emailResult === "confirmado"
+      ? "E-mail confirmado. Pedidos feitos com ele já aparecem aqui."
+      : emailResult === "invalido"
+        ? "Este link de confirmação não é válido. Abra o link do e-mail mais recente."
+        : "",
+  );
   const setAuth = useShopStore((state) => state.setAuth);
   const setFavorites = useShopStore((state) => state.setFavorites);
   const add = useShopStore((state) => state.add);
@@ -86,7 +104,7 @@ function CustomerAccount() {
         })
         .then((data) => {
           setAccount(data);
-          if (data) setFavorites(data.favorites.map((item) => item.productId));
+          if (data) setFavorites(data.favorites.map((item) => item.id));
         })
         .finally(() => setLoading(false)),
     [navigate, setAuth, setFavorites],
@@ -99,24 +117,60 @@ function CustomerAccount() {
     setAuth(false);
     navigate({ to: "/" });
   }
-  function reorder(order: Order) {
-    for (const item of order.items)
-      add({
-        productId: item.productId,
-        name: item.name,
-        image: item.image,
-        price: item.unitPrice,
-        qty: item.qty,
-        selections: item.selections,
-      });
-    navigate({ to: "/checkout" });
+  /** Preço, estoque e nome vêm do catálogo de hoje. O pedido antigo só diz o quê e quanto. */
+  async function reorder(order: Order) {
+    const items = order.items.flatMap(({ variantId, qty }) =>
+      variantId ? [{ variantId, qty }] : [],
+    );
+    const response = items.length
+      ? await fetch("/api/cart-quote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items }),
+        })
+      : null;
+    const lines = response?.ok
+      ? ((await response.json()) as CartQuote).lines.filter((line) => line.maxQty > 0)
+      : [];
+    if (!lines.length) {
+      setMessage("Os produtos deste pedido não estão disponíveis no momento.");
+      return;
+    }
+    for (const line of lines)
+      add(
+        {
+          variantId: line.variantId,
+          productId: line.productId,
+          slug: line.slug,
+          name: line.name,
+          variantName: line.variantName,
+          image: line.image,
+          priceCents: line.unitCents,
+          maxQty: line.maxQty,
+        },
+        line.qty,
+      );
+    if (lines.length < order.items.length)
+      setMessage("Alguns produtos deste pedido não estão disponíveis e ficaram de fora da sacola.");
   }
-  async function subscription(id: string, status: "active" | "paused" | "cancelled") {
-    await fetch("/api/customer-account", {
+  async function subscription(id: string, status: "paused" | "cancelled") {
+    if (
+      status === "cancelled" &&
+      !window.confirm("Cancelar esta assinatura? As próximas cobranças deixam de acontecer.")
+    )
+      return;
+    const response = await fetch("/api/customer-account", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "subscription", id, status }),
     });
+    setMessage(
+      response.ok
+        ? status === "paused"
+          ? "Assinatura pausada."
+          : "Assinatura cancelada."
+        : "Não foi possível alterar a assinatura. Fale com a nossa equipe.",
+    );
     await load();
   }
   if (loading)
@@ -124,7 +178,7 @@ function CustomerAccount() {
       <main className="container-page py-16 text-muted-foreground">Carregando sua conta...</main>
     );
   if (!account) return null;
-  const lastOrder = account.orders.find((order) => order.paymentStatus === "paid");
+  const lastOrder = account.orders.find((order) => isPaid(order.paymentStatus));
   return (
     <main className="container-page py-8 sm:py-14">
       <header className="flex flex-col gap-5 rounded-3xl bg-charcoal p-6 text-cream sm:flex-row sm:items-center sm:justify-between sm:p-8">
@@ -140,8 +194,8 @@ function CustomerAccount() {
             </p>
           </div>
         </div>
-        <Button variant="outline" onClick={() => void logout()}>
-          <LogOut className="mr-2 h-4 w-4" />
+        <Button variant="outline" className="text-charcoal" onClick={() => void logout()}>
+          <LogOut />
           Sair
         </Button>
       </header>
@@ -151,9 +205,7 @@ function CustomerAccount() {
           <div className="mt-1 font-display text-3xl text-secondary">
             {account.profile.loyaltyPoints}
           </div>
-          <p className="mt-1 text-xs text-secondary/75">
-            Você ganha 1 ponto por real em pedidos entregues.
-          </p>
+          <p className="mt-1 text-xs text-secondary">Você acumula pontos em pedidos concluídos.</p>
         </div>
         <div className="rounded-2xl border bg-card p-5">
           <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
@@ -163,7 +215,7 @@ function CustomerAccount() {
             {account.profile.referralCode || "Será gerado automaticamente"}
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            Compartilhe com amigos. As regras de recompensa podem ser configuradas em campanhas.
+            Compartilhe com amigos e acompanhe nossas campanhas.
           </p>
         </div>
       </section>
@@ -171,15 +223,13 @@ function CustomerAccount() {
         <section className="mt-6 flex flex-col gap-4 rounded-3xl border border-primary/30 bg-orange-soft p-5 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <p className="section-kicker">Seu último pedido</p>
-            <h2 className="font-display text-xl">
-              {lastOrder.items.map((item) => `${item.qty}× ${item.name}`).join(" · ")}
-            </h2>
+            <h2 className="font-display text-xl">{itemsText(lastOrder)}</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              {brl(lastOrder.totalCents / 100)} · {lastOrder.status}
+              {money(lastOrder.totalCents)} · {orderStatusLabel(lastOrder.status)}
             </p>
           </div>
-          <Button onClick={() => reorder(lastOrder)}>
-            <RotateCcw className="mr-2 h-4 w-4" />
+          <Button onClick={() => void reorder(lastOrder)}>
+            <RotateCcw />
             Pedir novamente
           </Button>
         </section>
@@ -189,10 +239,13 @@ function CustomerAccount() {
           ["orders", "Pedidos", PackageCheck],
           ["profile", "Dados e endereços", MapPin],
           ["favorites", "Favoritos", Heart],
-          ["subscriptions", "Assinaturas", CalendarDays],
+          // Assinaturas antigas continuam visíveis para quem tem uma, até serem encerradas.
+          ...(account.subscriptions.length ? [["subscriptions", "Assinaturas", CalendarDays]] : []),
         ].map(([key, label, Icon]) => (
           <button
             key={key as string}
+            type="button"
+            aria-pressed={tab === key}
             onClick={() => setTab(key as typeof tab)}
             className={`flex shrink-0 items-center gap-2 rounded-full px-4 py-2 text-sm font-bold ${tab === key ? "bg-secondary text-white" : "bg-muted"}`}
           >
@@ -201,8 +254,16 @@ function CustomerAccount() {
           </button>
         ))}
       </nav>
+      {!account.profile.emailVerifiedAt && (
+        <p className="mt-5 rounded-xl bg-orange-soft p-3 text-sm text-charcoal">
+          Confirme seu e-mail pelo link que enviamos no cadastro para ver também pedidos feitos sem
+          entrar na conta.
+        </p>
+      )}
       {message && (
-        <p className="mt-5 rounded-xl bg-green-soft p-3 text-sm text-secondary">{message}</p>
+        <p role="status" className="mt-5 rounded-xl bg-green-soft p-3 text-sm text-secondary">
+          {message}
+        </p>
       )}
       {tab === "orders" && (
         <section className="mt-6 space-y-4">
@@ -214,21 +275,24 @@ function CustomerAccount() {
                 <div className="flex flex-col gap-4 sm:flex-row sm:justify-between">
                   <div>
                     <p className="font-mono text-xs text-muted-foreground">{order.id}</p>
-                    <h2 className="mt-1 font-display text-xl">
-                      {order.items.map((item) => `${item.qty}× ${item.name}`).join(" · ")}
-                    </h2>
+                    <h2 className="mt-1 font-display text-xl">{itemsText(order)}</h2>
                     <p className="mt-2 text-sm">
                       {order.fulfillmentType === "pickup" ? "Retirada" : "Entrega"}
                       {order.deliveryDate
                         ? ` em ${new Date(`${order.deliveryDate}T12:00:00`).toLocaleDateString("pt-BR")}`
                         : ""}{" "}
-                      · <strong>{order.status}</strong>
+                      · <strong>{orderStatusLabel(order.status)}</strong>
                     </p>
+                    <OrderProgress order={order} />
                   </div>
                   <div className="sm:text-right">
-                    <strong>{brl(order.totalCents / 100)}</strong>
-                    <Button variant="outline" className="mt-3 block" onClick={() => reorder(order)}>
-                      <RotateCcw className="mr-2 h-4 w-4" />
+                    <strong>{money(order.totalCents)}</strong>
+                    <Button
+                      variant="outline"
+                      className="mt-3 flex sm:ml-auto"
+                      onClick={() => void reorder(order)}
+                    >
+                      <RotateCcw />
                       Repetir
                     </Button>
                   </div>
@@ -250,64 +314,94 @@ function CustomerAccount() {
       {tab === "favorites" && (
         <section className="mt-6">
           {account.favorites.length ? (
-            <div className="rounded-2xl border bg-card p-5">
-              <h2 className="font-display text-xl">Seus favoritos</h2>
-              <p className="mt-2 text-sm text-muted-foreground">
-                {account.favorites.length} item(ns) salvo(s) para encontrar mais rápido no cardápio.
-              </p>
-              <Link to="/" className="mt-4 inline-block font-bold text-primary-dark">
-                Abrir cardápio →
-              </Link>
-            </div>
+            <ProductGrid products={account.favorites} />
           ) : (
-            <Empty text="Você ainda não salvou refeições favoritas." />
+            <Empty text="Você ainda não salvou produtos favoritos. Toque no coração de um produto para guardá-lo aqui." />
           )}
         </section>
       )}
       {tab === "subscriptions" && (
         <section className="mt-6 space-y-4">
-          {account.subscriptions.length === 0 ? (
-            <Empty text="Você ainda não possui assinatura ativa." />
-          ) : (
-            account.subscriptions.map((plan) => (
-              <article
-                key={plan.id}
-                className="flex flex-col gap-4 rounded-2xl border bg-card p-5 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div>
-                  <h2 className="font-display text-xl">
-                    Plano {plan.interval === "weekly" ? "semanal" : plan.interval}
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    Status: {plan.status}{" "}
-                    {plan.nextDeliveryDate ? `· próxima entrega ${plan.nextDeliveryDate}` : ""}
-                  </p>
-                </div>
+          <p className="rounded-2xl bg-orange-soft p-4 text-sm text-charcoal">
+            Não oferecemos mais novas assinaturas. Você pode pausar ou cancelar a sua quando quiser.
+          </p>
+          {account.subscriptions.map((plan) => (
+            <article
+              key={plan.id}
+              className="flex flex-col gap-4 rounded-2xl border bg-card p-5 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div>
+                <h2 className="font-display text-xl">
+                  Assinatura {intervalLabels[plan.interval] ?? plan.interval}
+                </h2>
+                <p className="text-sm text-muted-foreground">
+                  {subscriptionLabels[plan.status] ?? plan.status}
+                  {plan.nextDeliveryDate
+                    ? ` · próxima entrega ${plan.nextDeliveryDate.split("-").reverse().join("/")}`
+                    : ""}
+                </p>
+              </div>
+              {plan.status !== "cancelled" && (
                 <div className="flex gap-2">
-                  {plan.status === "active" ? (
+                  {plan.status === "active" && (
                     <Button variant="outline" onClick={() => void subscription(plan.id, "paused")}>
-                      <Pause className="mr-2 h-4 w-4" />
-                      Pausar
-                    </Button>
-                  ) : (
-                    <Button variant="outline" onClick={() => void subscription(plan.id, "active")}>
-                      <Play className="mr-2 h-4 w-4" />
-                      Retomar
+                      <Pause /> Pausar
                     </Button>
                   )}
                   <Button
                     variant="destructive"
                     onClick={() => void subscription(plan.id, "cancelled")}
                   >
-                    Cancelar
+                    Cancelar assinatura
                   </Button>
                 </div>
-              </article>
-            ))
-          )}
+              )}
+            </article>
+          ))}
         </section>
       )}
     </main>
+  );
+}
+
+const intervalLabels: Record<string, string> = {
+  weekly: "semanal",
+  biweekly: "quinzenal",
+  monthly: "mensal",
+  quarterly: "trimestral",
+};
+const subscriptionLabels: Record<string, string> = {
+  active: "Ativa",
+  paused: "Pausada",
+  ending: "Termina no fim do período",
+  cancelled: "Cancelada",
+  past_due: "Pagamento pendente",
+};
+
+const itemsText = (order: Order) =>
+  order.items
+    .map((item) => `${item.qty}× ${[item.name, item.variantName].filter(Boolean).join(" ")}`)
+    .join(" · ");
+
+function OrderProgress({ order }: { order: Order }) {
+  const steps = orderSteps(order.fulfillmentType);
+  const current = steps.indexOf(currentStatus(order.status));
+  if (current < 0) return null;
+  return (
+    <ol className="mt-4 flex gap-1.5" aria-label="Andamento do pedido">
+      {steps.map((step, index) => (
+        <li
+          key={step}
+          aria-current={index === current ? "step" : undefined}
+          className={`h-1.5 w-10 rounded-full ${index <= current ? "bg-primary" : "bg-border"}`}
+        >
+          <span className="sr-only">
+            {orderStatusLabel(step)}
+            {index <= current ? " (concluído)" : ""}
+          </span>
+        </li>
+      ))}
+    </ol>
   );
 }
 function Empty({ text }: { text: string }) {
@@ -322,14 +416,17 @@ function Profile({ account, onSaved }: { account: Account; onSaved: () => void }
     name: account.profile.name,
     phone: account.profile.phone || "",
   });
+  const [error, setError] = useState("");
   async function save(event: React.FormEvent) {
     event.preventDefault();
+    setError("");
     const response = await fetch("/api/customer-account", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "profile", ...form }),
     });
     if (response.ok) onSaved();
+    else setError("Revise o nome e o WhatsApp com DDD.");
   }
   return (
     <section className="mt-6 grid gap-5 lg:grid-cols-2">
@@ -337,16 +434,26 @@ function Profile({ account, onSaved }: { account: Account; onSaved: () => void }
         <h2 className="font-display text-xl">Contato</h2>
         <div className="mt-4 space-y-4">
           <div>
-            <Label>Nome</Label>
-            <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <Label htmlFor="conta-nome">Nome</Label>
+            <Input
+              id="conta-nome"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+            />
           </div>
           <div>
-            <Label>WhatsApp</Label>
+            <Label htmlFor="conta-whatsapp">WhatsApp</Label>
             <Input
+              id="conta-whatsapp"
               value={form.phone}
               onChange={(e) => setForm({ ...form, phone: e.target.value })}
             />
           </div>
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
           <Button>Salvar dados</Button>
         </div>
       </form>
@@ -361,13 +468,13 @@ function Profile({ account, onSaved }: { account: Account; onSaved: () => void }
                   {address.isDefault ? " · principal" : ""}
                 </strong>
                 <br />
-                {address.street}, {address.number} · {address.district}, Manaus
+                {address.street}, {address.number} · {address.district}, {address.city}
               </li>
             ))}
           </ul>
         ) : (
           <p className="mt-3 text-sm text-muted-foreground">
-            Seu endereço será salvo quando essa opção for ativada no checkout.
+            O endereço usado na próxima compra com entrega fica salvo aqui.
           </p>
         )}
       </div>

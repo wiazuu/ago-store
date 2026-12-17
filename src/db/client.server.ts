@@ -31,8 +31,5 @@ export function getDatabase() {
   return database;
 }
 
-export async function closeDatabase() {
-  await pool?.end();
-  pool = undefined;
-  database = undefined;
-}
+export type Database = ReturnType<typeof getDatabase>;
+export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];

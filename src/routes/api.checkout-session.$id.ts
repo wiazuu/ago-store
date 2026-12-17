@@ -1,14 +1,27 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getStripe } from "@/lib/stripe.server";
-import { reconcileStripeCheckoutSession } from "@/lib/orders.server";
+import { isKnownStripeSession, reconcileStripeCheckoutSession } from "@/lib/orders.server";
+import { allowRequest } from "@/lib/rate-limit.server";
 
 export const Route = createFileRoute("/api/checkout-session/$id")({
   server: {
     handlers: {
-      GET: async ({ params }) => {
+      GET: async ({ request, params }) => {
+        if (!allowRequest(request, "checkout-session", 120, 10 * 60 * 1000))
+          return Response.json(
+            { error: "Muitas consultas. Aguarde alguns minutos." },
+            { status: 429 },
+          );
         if (!/^cs_(test_|live_)?[a-zA-Z0-9]+$/.test(params.id)) {
           return Response.json({ error: "Sessão inválida." }, { status: 400 });
         }
+
+        // Só consulta a Stripe por sessões criadas pela loja.
+        if (!(await isKnownStripeSession(params.id)))
+          return Response.json(
+            { error: "Não foi possível confirmar o pagamento." },
+            { status: 404 },
+          );
 
         try {
           const stripe = getStripe();

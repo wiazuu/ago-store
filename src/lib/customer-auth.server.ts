@@ -1,9 +1,8 @@
 import "@tanstack/react-start/server-only";
-import { verify } from "@node-rs/argon2";
 import { and, eq, gt, lt } from "drizzle-orm";
 import { customerSessions, customerUsers } from "@/db/schema";
 import { getDatabase, hasDatabase } from "@/db/client.server";
-import { hashAdminPassword } from "@/lib/admin-auth.server";
+import { hashAdminPassword, verifyPassword } from "@/lib/admin-auth.server";
 import { clientIp, isSecureRequest, privacyHash, randomToken, sha256 } from "@/lib/security.server";
 
 const SESSION_SECONDS = 30 * 24 * 60 * 60;
@@ -71,7 +70,7 @@ export async function loginCustomer(request: Request, email: string, password: s
     .from(customerUsers)
     .where(and(eq(customerUsers.email, normalized), eq(customerUsers.active, true)))
     .limit(1);
-  if (!user || !(await verify(user.passwordHash, password).catch(() => false))) return null;
+  if (!(await verifyPassword(user?.passwordHash, password)) || !user) return null;
   await db.delete(customerSessions).where(lt(customerSessions.expiresAt, new Date()));
   const token = randomToken();
   const expiresAt = new Date(Date.now() + SESSION_SECONDS * 1000);
