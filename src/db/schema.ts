@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   customType,
@@ -11,18 +12,10 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
-import type {
-  AppearanceConfig,
-  Banner,
-  Category,
-  Coupon,
-  HomeConfig,
-  InstitutionalContent,
-  Kit,
-  Objective,
-  Order,
-  Product,
-} from "@/data/types";
+import type { Banner, Coupon } from "@/data/types";
+
+export * from "./schema-catalog";
+export * from "./schema-legacy";
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   dataType() {
@@ -38,6 +31,12 @@ export const adminUsers = pgTable(
     email: text("email"),
     passwordHash: text("password_hash").notNull(),
     active: boolean("active").notNull().default(true),
+    // "owner" tem acesso total; "staff" acessa apenas as áreas listadas em permissions.
+    role: text("role").$type<"owner" | "staff">().notNull().default("staff"),
+    permissions: text("permissions")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
     passwordChangedAt: timestamp("password_changed_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -86,85 +85,6 @@ export const siteContent = pgTable("site_content", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const catalogCategories = pgTable(
-  "catalog_categories",
-  {
-    id: text("id").primaryKey(),
-    slug: text("slug").notNull(),
-    name: text("name").notNull(),
-    active: boolean("active").notNull().default(true),
-    sortOrder: integer("sort_order").notNull().default(0),
-    data: jsonb("data").$type<Category>().notNull(),
-    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    uniqueIndex("catalog_categories_slug_unique").on(table.slug),
-    index("catalog_categories_active_order_idx").on(table.active, table.sortOrder),
-  ],
-);
-
-export const catalogObjectives = pgTable(
-  "catalog_objectives",
-  {
-    id: text("id").primaryKey(),
-    slug: text("slug").notNull(),
-    name: text("name").notNull(),
-    active: boolean("active").notNull().default(true),
-    sortOrder: integer("sort_order").notNull().default(0),
-    data: jsonb("data").$type<Objective>().notNull(),
-    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    uniqueIndex("catalog_objectives_slug_unique").on(table.slug),
-    index("catalog_objectives_active_order_idx").on(table.active, table.sortOrder),
-  ],
-);
-
-export const catalogProducts = pgTable(
-  "catalog_products",
-  {
-    id: text("id").primaryKey(),
-    slug: text("slug").notNull(),
-    name: text("name").notNull(),
-    categoryId: text("category_id").notNull(),
-    active: boolean("active").notNull().default(true),
-    featured: boolean("featured").notNull().default(false),
-    priceCents: integer("price_cents").notNull().default(0),
-    data: jsonb("data").$type<Product>().notNull(),
-    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    uniqueIndex("catalog_products_slug_unique").on(table.slug),
-    index("catalog_products_category_active_idx").on(table.categoryId, table.active),
-    index("catalog_products_featured_idx").on(table.featured),
-  ],
-);
-
-export const catalogKits = pgTable(
-  "catalog_kits",
-  {
-    id: text("id").primaryKey(),
-    slug: text("slug").notNull(),
-    name: text("name").notNull(),
-    active: boolean("active").notNull().default(true),
-    priceCents: integer("price_cents").notNull().default(0),
-    data: jsonb("data").$type<Kit>().notNull(),
-    updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    uniqueIndex("catalog_kits_slug_unique").on(table.slug),
-    index("catalog_kits_active_idx").on(table.active),
-  ],
-);
-
 export const siteBanners = pgTable(
   "site_banners",
   {
@@ -199,9 +119,7 @@ export const siteCoupons = pgTable(
 
 export const siteSettings = pgTable("site_settings", {
   key: text("key").primaryKey(),
-  data: jsonb("data")
-    .$type<HomeConfig | InstitutionalContent | AppearanceConfig | Order[] | { normalized: true }>()
-    .notNull(),
+  data: jsonb("data").$type<unknown>().notNull(),
   updatedBy: uuid("updated_by").references(() => adminUsers.id, { onDelete: "set null" }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
@@ -221,29 +139,6 @@ export const mediaAssets = pgTable(
   (table) => [
     uniqueIndex("media_assets_sha256_unique").on(table.sha256),
     index("media_assets_created_idx").on(table.createdAt),
-  ],
-);
-
-export const emporiumProducts = pgTable(
-  "emporium_products",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    name: text("name").notNull(),
-    slug: text("slug").notNull(),
-    category: text("category").notNull(),
-    shortDescription: text("short_description").notNull(),
-    description: text("description").notNull(),
-    image: text("image").notNull(),
-    priceCents: integer("price_cents").notNull(),
-    stock: integer("stock").notNull().default(0),
-    active: boolean("active").notNull().default(true),
-    featured: boolean("featured").notNull().default(false),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    uniqueIndex("emporium_products_slug_unique").on(table.slug),
-    index("emporium_products_active_idx").on(table.active),
   ],
 );
 
@@ -279,12 +174,16 @@ export const shopOrders = pgTable(
     discountCents: integer("discount_cents").notNull(),
     totalCents: integer("total_cents").notNull(),
     coupon: text("coupon"),
+    // Verdadeiro enquanto o pedido ocupa um uso do cupom (devolvido se não for pago).
+    couponHeld: boolean("coupon_held").notNull().default(false),
     fulfillmentType: text("fulfillment_type").notNull().default("delivery"),
     deliveryDate: date("delivery_date"),
     deliveryWindow: text("delivery_window"),
     subscriptionInterval: text("subscription_interval"),
     status: text("status").notNull().default("aguardando-pagamento"),
     paymentStatus: text("payment_status").notNull().default("unpaid"),
+    // Itens já conferidos na separação: { "<variação>": quantidade }.
+    picking: jsonb("picking").$type<Record<string, number>>().notNull().default({}),
     paidAt: timestamp("paid_at", { withTimezone: true }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -295,6 +194,8 @@ export const shopOrders = pgTable(
     index("shop_orders_created_idx").on(table.createdAt),
     index("shop_orders_customer_idx").on(table.customerUserId),
     index("shop_orders_delivery_date_idx").on(table.deliveryDate),
+    index("shop_orders_status_idx").on(table.status, table.createdAt),
+    index("shop_orders_paid_idx").on(table.paidAt),
   ],
 );
 
@@ -385,6 +286,8 @@ export const customerUsers = pgTable(
     phone: text("phone"),
     loyaltyPoints: integer("loyalty_points").notNull().default(0),
     referralCode: text("referral_code"),
+    // Pedidos feitos como visitante só são vinculados à conta após confirmar o e-mail.
+    emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true }),
     passwordHash: text("password_hash").notNull(),
     active: boolean("active").notNull().default(true),
     passwordChangedAt: timestamp("password_changed_at", { withTimezone: true })

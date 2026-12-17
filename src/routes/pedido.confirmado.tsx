@@ -3,9 +3,9 @@ import { useEffect, useState } from "react";
 import { z } from "zod";
 import { CheckCircle2, Clock3, LoaderCircle, ReceiptText, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useShopStore } from "@/store/shop-store";
-import { useAdminStore } from "@/store/admin-store";
-import { brl } from "@/lib/format";
+import { useCartReady, useShopStore } from "@/store/shop-store";
+import { money } from "@/lib/format";
+import { isPaid } from "@/lib/order-status";
 
 const searchSchema = z.object({ session_id: z.string().optional() });
 
@@ -24,14 +24,17 @@ type SessionResult = {
 
 export const Route = createFileRoute("/pedido/confirmado")({
   validateSearch: searchSchema,
+  head: () => ({
+    meta: [{ title: "Seu pedido | agô" }, { name: "robots", content: "noindex" }],
+  }),
   component: OrderConfirmedPage,
 });
 
 function OrderConfirmedPage() {
   const { session_id: sessionId } = Route.useSearch();
   const clear = useShopStore((state) => state.clear);
-  const cartItems = useShopStore((state) => state.items);
-  const completePaidOrder = useAdminStore((state) => state.completePaidOrder);
+  const ready = useCartReady();
+  const authed = useShopStore((state) => state.authed);
   const [session, setSession] = useState<SessionResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,48 +45,33 @@ function OrderConfirmedPage() {
     }
 
     let active = true;
-    fetch(`/api/checkout-session/${encodeURIComponent(sessionId)}`)
-      .then(async (response) => {
-        const data = await response.json();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let checks = 0;
+    const check = async () => {
+      try {
+        const response = await fetch(`/api/checkout-session/${encodeURIComponent(sessionId)}`);
+        const data = (await response.json()) as SessionResult & { error?: string };
         if (!response.ok) throw new Error(data.error ?? "Falha ao confirmar pagamento.");
-        return data as SessionResult;
-      })
-      .then((data) => {
         if (!active) return;
         setSession(data);
-        if (data.paymentStatus === "paid" && data.orderId) {
-          completePaidOrder(
-            {
-              id: data.orderId,
-              number: `#${data.orderId.replace("ago_", "").slice(0, 10).toUpperCase()}`,
-              customer: data.customer,
-              address: "Endereço confirmado no Stripe Checkout",
-              payment: "stripe",
-              items: data.items.map((item) => ({
-                productId: item.id,
-                name: item.name,
-                qty: item.qty,
-                price: item.amountTotal / Math.max(1, item.qty) / 100,
-              })),
-              subtotal: (data.amountSubtotal ?? 0) / 100,
-              shipping: data.shipping / 100,
-              discount: data.discount / 100,
-              total: (data.amountTotal ?? 0) / 100,
-              status: "recebido",
-              createdAt: new Date().toISOString(),
-            },
-            cartItems.map((item) => ({ productId: item.productId, qty: item.qty })),
-            data.coupon,
-          );
-          clear();
-        }
-      })
-      .catch((reason: Error) => active && setError(reason.message));
+        // O pedido e o estoque já foram registrados no servidor. Aqui só se esvazia a sacola.
+        if (data.status === "complete") clear();
+        // Pix leva alguns segundos para ser confirmado: confere de novo por até dois minutos.
+        if (data.paymentStatus === "unpaid" && checks++ < 24)
+          timer = setTimeout(() => void check(), 5000);
+      } catch (reason) {
+        if (active)
+          setError(reason instanceof Error ? reason.message : "Falha ao confirmar pagamento.");
+      }
+    };
+    // A sacola salva precisa ser lida antes de ser esvaziada.
+    if (ready) void check();
 
     return () => {
       active = false;
+      clearTimeout(timer);
     };
-  }, [cartItems, clear, completePaidOrder, sessionId]);
+  }, [clear, ready, sessionId]);
 
   if (error) {
     return (
@@ -93,12 +81,12 @@ function OrderConfirmedPage() {
           <h1 className="font-display text-3xl">Não conseguimos confirmar agora</h1>
           <p className="mt-3 text-sm text-muted-foreground">{error}</p>
           <div className="mt-7 flex flex-col justify-center gap-3 sm:flex-row">
-            <Link to="/checkout">
-              <Button>Voltar ao checkout</Button>
-            </Link>
-            <Link to="/">
-              <Button variant="outline">Ir para a home</Button>
-            </Link>
+            <Button asChild>
+              <Link to="/checkout">Voltar ao checkout</Link>
+            </Button>
+            <Button asChild variant="outline">
+              <Link to="/">Ir para o início</Link>
+            </Button>
           </div>
         </div>
       </main>
@@ -117,7 +105,7 @@ function OrderConfirmedPage() {
     );
   }
 
-  const paid = session.paymentStatus === "paid";
+  const paid = isPaid(session.paymentStatus);
   return (
     <main className="container-page py-12 sm:py-20">
       <div className="mx-auto max-w-2xl overflow-hidden rounded-3xl bg-card brand-shadow-lg">
@@ -129,7 +117,7 @@ function OrderConfirmedPage() {
           ) : (
             <Clock3 className="mx-auto mb-4 h-16 w-16 text-primary" />
           )}
-          <p className="section-kicker text-primary">Pedido {session.orderId}</p>
+          <p className="section-kicker break-all text-primary">Pedido {session.orderId}</p>
           <h1 className="mt-2 font-display text-3xl sm:text-4xl">
             {paid ? "Pagamento confirmado!" : "Pagamento em processamento"}
           </h1>
@@ -147,21 +135,38 @@ function OrderConfirmedPage() {
                 <div>
                   <span className="font-semibold">{item.qty}×</span> {item.name}
                 </div>
-                <div className="shrink-0 font-semibold">{brl(item.amountTotal / 100)}</div>
+                <div className="shrink-0 font-semibold">{money(item.amountTotal)}</div>
               </div>
             ))}
           </div>
+          {session.shipping > 0 && (
+            <div className="mt-3 flex justify-between text-sm text-muted-foreground">
+              <span>Entrega</span>
+              <span>{money(session.shipping)}</span>
+            </div>
+          )}
+          {session.discount > 0 && (
+            <div className="mt-3 flex justify-between text-sm text-secondary">
+              <span>Desconto {session.coupon}</span>
+              <span>-{money(session.discount)}</span>
+            </div>
+          )}
           <div className="mt-6 flex items-center justify-between border-t pt-5">
-            <span className="text-sm text-muted-foreground">Total pago</span>
-            <span className="font-display text-2xl">{brl((session.amountTotal ?? 0) / 100)}</span>
+            <span className="text-sm text-muted-foreground">{paid ? "Total pago" : "Total"}</span>
+            <span className="font-display text-2xl">{money(session.amountTotal ?? 0)}</span>
           </div>
           <div className="mt-6 flex items-center gap-2 rounded-2xl bg-green-soft p-4 text-sm text-secondary">
             <ShieldCheck className="h-5 w-5 shrink-0" />
             Pagamento processado em ambiente seguro pela Stripe.
           </div>
-          <Link to="/" className="mt-7 block">
-            <Button className="h-12 w-full">Voltar para a home</Button>
-          </Link>
+          {authed && (
+            <Button asChild variant="outline" className="mt-7 h-12 w-full">
+              <Link to="/minha-conta">Acompanhar pedido</Link>
+            </Button>
+          )}
+          <Button asChild className="mt-3 h-12 w-full">
+            <Link to="/produtos">Continuar comprando</Link>
+          </Button>
         </div>
       </div>
     </main>

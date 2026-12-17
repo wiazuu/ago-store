@@ -1,38 +1,43 @@
+import { useEffect, useState } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+/** Preço e limite são só a última informação exibida. O servidor recalcula tudo na cotação. */
 export interface CartItem {
+  variantId: string;
   productId: string;
+  slug: string;
   name: string;
+  variantName: string;
   image: string;
-  price: number;
+  priceCents: number;
+  maxQty: number;
   qty: number;
-  selections?: { productId: string; name: string; qty: number }[];
-  subscriptionInterval?: "weekly" | "monthly" | "quarterly";
 }
 
 interface ShopState {
   items: CartItem[];
   drawerOpen: boolean;
   coupon: string | null;
-  cep: string;
   authed: boolean;
-  adminAuthed: boolean;
   favoriteIds: string[];
+  /** Última tentativa de pagamento enviada à Stripe, para liberar a reserva se houver outra. */
+  lastAttemptId: string | null;
 
-  add: (i: Omit<CartItem, "qty"> & { qty?: number }) => void;
-  remove: (id: string) => void;
-  setQty: (id: string, qty: number) => void;
+  add: (item: Omit<CartItem, "qty">, qty?: number) => void;
+  remove: (variantId: string) => void;
+  setQty: (variantId: string, qty: number) => void;
+  sync: (changes: Partial<CartItem>[]) => void;
   clear: () => void;
   openDrawer: () => void;
   closeDrawer: () => void;
-  toggleDrawer: () => void;
-  setCoupon: (c: string | null) => void;
-  setCep: (c: string) => void;
-  setAuth: (v: boolean) => void;
-  setAdminAuth: (v: boolean) => void;
+  setCoupon: (code: string | null) => void;
+  setAuth: (value: boolean) => void;
   setFavorites: (ids: string[]) => void;
+  setLastAttempt: (id: string | null) => void;
 }
+
+const clamp = (qty: number, max: number) => Math.max(1, Math.min(qty, Math.max(1, max)));
 
 export const useShopStore = create<ShopState>()(
   persist(
@@ -40,47 +45,84 @@ export const useShopStore = create<ShopState>()(
       items: [],
       drawerOpen: false,
       coupon: null,
-      cep: "",
       authed: false,
-      adminAuthed: false,
       favoriteIds: [],
-      add: (i) =>
-        set((s) => {
-          const existing = s.items.find((x) => x.productId === i.productId);
-          if (existing)
-            return {
-              items: s.items.map((x) =>
-                x.productId === i.productId ? { ...x, qty: Math.min(20, x.qty + (i.qty ?? 1)) } : x,
-              ),
-              drawerOpen: true,
-            };
+      lastAttemptId: null,
+      add: (item, qty = 1) =>
+        set((state) => {
+          const existing = state.items.find((line) => line.variantId === item.variantId);
           return {
-            items: [...s.items, { ...i, qty: Math.min(20, Math.max(1, i.qty ?? 1)) }],
             drawerOpen: true,
+            items: existing
+              ? state.items.map((line) =>
+                  line === existing
+                    ? { ...line, ...item, qty: clamp(line.qty + qty, item.maxQty) }
+                    : line,
+                )
+              : [...state.items, { ...item, qty: clamp(qty, item.maxQty) }],
           };
         }),
-      remove: (id) => set((s) => ({ items: s.items.filter((x) => x.productId !== id) })),
-      setQty: (id, qty) =>
-        set((s) => ({
+      remove: (variantId) =>
+        set((state) => ({ items: state.items.filter((line) => line.variantId !== variantId) })),
+      setQty: (variantId, qty) =>
+        set((state) => ({
           items:
             qty <= 0
-              ? s.items.filter((x) => x.productId !== id)
-              : s.items.map((x) => (x.productId === id ? { ...x, qty: Math.min(20, qty) } : x)),
+              ? state.items.filter((line) => line.variantId !== variantId)
+              : state.items.map((line) =>
+                  line.variantId === variantId ? { ...line, qty: clamp(qty, line.maxQty) } : line,
+                ),
         })),
-      clear: () => set({ items: [], coupon: null }),
+      sync: (changes) =>
+        set((state) => ({
+          items: state.items.map((line) => ({
+            ...line,
+            ...changes.find((change) => change.variantId === line.variantId),
+          })),
+        })),
+      clear: () => set({ items: [], coupon: null, lastAttemptId: null }),
       openDrawer: () => set({ drawerOpen: true }),
       closeDrawer: () => set({ drawerOpen: false }),
-      toggleDrawer: () => set((s) => ({ drawerOpen: !s.drawerOpen })),
-      setCoupon: (c) => set({ coupon: c }),
-      setCep: (c) => set({ cep: c }),
-      setAuth: (v) => set({ authed: v }),
-      setAdminAuth: (v) => set({ adminAuthed: v }),
-      setFavorites: (ids) => set({ favoriteIds: ids }),
+      setCoupon: (coupon) => set({ coupon }),
+      setAuth: (authed) => set({ authed }),
+      setFavorites: (favoriteIds) => set({ favoriteIds }),
+      setLastAttempt: (lastAttemptId) => set({ lastAttemptId }),
     }),
-    { name: "ago-shop-v1" },
+    {
+      name: "ago-shop-v1",
+      // O servidor não conhece o carrinho. A raiz chama rehydrate() depois de montar, para o HTML
+      // do servidor e o do navegador serem iguais.
+      skipHydration: true,
+      version: 2,
+      partialize: ({ items, coupon, authed, favoriteIds, lastAttemptId }) => ({
+        items,
+        coupon,
+        authed,
+        favoriteIds,
+        lastAttemptId,
+      }),
+      // O carrinho antigo guardava refeições e kits, que não existem mais no catálogo.
+      migrate: (saved) => ({
+        items: [],
+        coupon: null,
+        authed: Boolean((saved as { authed?: boolean } | undefined)?.authed),
+        favoriteIds: [],
+        lastAttemptId: null,
+      }),
+    },
   ),
 );
 
-export const useCartCount = () => useShopStore((s) => s.items.reduce((a, b) => a + b.qty, 0));
-export const useCartSubtotal = () =>
-  useShopStore((s) => s.items.reduce((a, b) => a + b.qty * b.price, 0));
+/** false até o carrinho salvo no navegador ser lido. */
+export function useCartReady() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const { persist: storage } = useShopStore;
+    setReady(storage.hasHydrated());
+    return storage.onFinishHydration(() => setReady(true));
+  }, []);
+  return ready;
+}
+
+export const useCartCount = () =>
+  useShopStore((state) => state.items.reduce((sum, line) => sum + line.qty, 0));

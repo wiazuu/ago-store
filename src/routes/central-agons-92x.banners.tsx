@@ -1,148 +1,214 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { useAdminStore } from "@/store/admin-store";
-import type { Banner } from "@/data/types";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Plus, Pencil, Trash2 } from "lucide-react";
+import {
+  NumberField,
+  SelectField,
+  SwitchField,
+  TextAreaField,
+  TextField,
+} from "@/components/admin/fields";
 import { ImageUploadField } from "@/components/admin/ImageUploadField";
+import {
+  Badge,
+  ConfirmDialog,
+  EmptyState,
+  FormPanel,
+  PageHeader,
+  QueryState,
+  same,
+  type Confirmation,
+} from "@/components/admin/ui";
+import { ProductImage } from "@/components/shop/ProductImage";
+import { Button } from "@/components/ui/button";
+import {
+  formatDate,
+  todayKey,
+  useAdminAction,
+  useAdminQuery,
+  type ActionInput,
+} from "@/lib/admin-client";
 
-export const Route = createFileRoute("/central-agons-92x/banners")({ component: AdminBanners });
+export const Route = createFileRoute("/central-agons-92x/banners")({ component: Banners });
 
-const empty: Banner = {
-  id: "",
+type Input = ActionInput<"banner.save">;
+const places: { value: Input["location"]; label: string }[] = [
+  { value: "home-hero", label: "Topo da página inicial" },
+  { value: "home-mid", label: "Meio da página inicial" },
+  { value: "category", label: "Página de produtos e categorias" },
+];
+const blank: Input = {
   location: "home-hero",
   title: "",
   subtitle: "",
   image: "",
-  link: "/",
-  ctaText: "Ver mais",
+  link: "/produtos",
+  ctaText: "Ver produtos",
+  startDate: "",
+  endDate: "",
   active: true,
-  order: 99,
+  order: 0,
 };
 
-function AdminBanners() {
-  const items = useAdminStore((s) => s.banners);
-  const upsert = useAdminStore((s) => s.upsertBanner);
-  const del = useAdminStore((s) => s.deleteBanner);
-  const [editing, setEditing] = useState<Banner | null>(null);
-  const [open, setOpen] = useState(false);
-
+function Banners() {
+  const query = useAdminQuery("content");
+  const [editing, setEditing] = useState<Input | null>(null);
+  const [confirming, setConfirming] = useState<Confirmation | null>(null);
+  const remove = useAdminAction("banner.delete", { success: "Banner excluído." });
+  const today = todayKey();
   return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        <Button
-          onClick={() => {
-            setEditing({ ...empty, id: `b${Date.now()}` });
-            setOpen(true);
-          }}
-          className="rounded-full"
-        >
-          <Plus className="w-4 h-4" /> Novo banner
+    <>
+      <PageHeader
+        title="Banners e campanhas"
+        description="Com datas de início e fim, a campanha entra e sai da loja sozinha."
+      >
+        <Button onClick={() => setEditing(blank)}>
+          <Plus /> Novo banner
         </Button>
-      </div>
-      <div className="grid md:grid-cols-2 gap-4">
-        {items.map((b) => (
-          <div key={b.id} className="bg-card rounded-2xl brand-shadow overflow-hidden">
-            <div className="aspect-[16/9]">
-              <img src={b.image} alt="" className="w-full h-full object-cover" />
-            </div>
-            <div className="p-4">
-              <div className="text-xs text-muted-foreground uppercase mb-1">{b.location}</div>
-              <div className="font-display text-lg">{b.title}</div>
-              <div className="text-sm text-muted-foreground mb-3">{b.subtitle}</div>
-              <div className="flex gap-1">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setEditing({ ...b });
-                    setOpen(true);
-                  }}
-                >
-                  <Pencil className="w-3 h-3" />
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => del(b.id)}>
-                  <Trash2 className="w-3 h-3" />
-                </Button>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
+      </PageHeader>
+      <QueryState query={query}>
+        {({ banners }) =>
+          banners.length === 0 ? (
+            <EmptyState title="Nenhum banner ainda" />
+          ) : (
+            <ul className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {banners.map((banner) => {
+                const state = !banner.active
+                  ? (["Desativado", "neutral"] as const)
+                  : banner.endDate && banner.endDate < today
+                    ? (["Encerrado", "neutral"] as const)
+                    : banner.startDate && banner.startDate > today
+                      ? (["Agendado", "warn"] as const)
+                      : (["No ar", "good"] as const);
+                return (
+                  <li key={banner.id} className="overflow-hidden rounded-2xl bg-card brand-shadow">
+                    <div className="aspect-[16/7] bg-muted">
+                      <ProductImage src={banner.image} alt="" />
+                    </div>
+                    <div className="p-4">
+                      <div className="flex items-start justify-between gap-2">
+                        <h2 className="font-display text-lg">{banner.title}</h2>
+                        <Badge tone={state[1]}>{state[0]}</Badge>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {places.find((item) => item.value === banner.location)?.label}
+                        {(banner.startDate || banner.endDate) &&
+                          ` · ${banner.startDate ? formatDate(banner.startDate) : "já"} a ${banner.endDate ? formatDate(banner.endDate) : "sem fim"}`}
+                      </p>
+                      <div className="mt-3 flex gap-1">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setEditing({ ...blank, ...banner })}
+                        >
+                          <Pencil /> Editar
+                        </Button>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          aria-label={`Excluir ${banner.title}`}
+                          onClick={() =>
+                            setConfirming({
+                              title: `Excluir o banner ${banner.title}?`,
+                              description: "Esta exclusão não pode ser desfeita.",
+                              confirm: "Excluir banner",
+                              destructive: true,
+                              run: () => remove.mutate({ id: banner.id }),
+                            })
+                          }
+                        >
+                          <Trash2 />
+                        </Button>
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )
+        }
+      </QueryState>
+      {editing && (
+        <BannerForm key={editing.id ?? "novo"} initial={editing} onClose={() => setEditing(null)} />
+      )}
+      <ConfirmDialog value={confirming} onClose={() => setConfirming(null)} />
+    </>
+  );
+}
 
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{editing?.title || "Novo banner"}</DialogTitle>
-          </DialogHeader>
-          {editing && (
-            <div className="space-y-3">
-              <div>
-                <Label>Local</Label>
-                <Input
-                  value={editing.location}
-                  onChange={(e) =>
-                    setEditing({ ...editing, location: e.target.value as Banner["location"] })
-                  }
-                />
-              </div>
-              <div>
-                <Label>Título</Label>
-                <Input
-                  value={editing.title}
-                  onChange={(e) => setEditing({ ...editing, title: e.target.value })}
-                />
-              </div>
-              <div>
-                <Label>Subtítulo</Label>
-                <Input
-                  value={editing.subtitle}
-                  onChange={(e) => setEditing({ ...editing, subtitle: e.target.value })}
-                />
-              </div>
-              <ImageUploadField value={editing.image} onChange={(image) => setEditing({ ...editing, image })} />
-              <div>
-                <Label>Link</Label>
-                <Input
-                  value={editing.link}
-                  onChange={(e) => setEditing({ ...editing, link: e.target.value })}
-                />
-              </div>
-              <div>
-                <Label>Texto do botão</Label>
-                <Input
-                  value={editing.ctaText}
-                  onChange={(e) => setEditing({ ...editing, ctaText: e.target.value })}
-                />
-              </div>
-              <label className="flex items-center gap-2">
-                <Switch
-                  checked={editing.active}
-                  onCheckedChange={(v) => setEditing({ ...editing, active: v })}
-                />{" "}
-                Ativo
-              </label>
-              <div className="flex justify-end gap-2">
-                <Button variant="outline" onClick={() => setOpen(false)}>
-                  Cancelar
-                </Button>
-                <Button
-                  onClick={() => {
-                    upsert(editing);
-                    setOpen(false);
-                  }}
-                >
-                  Salvar
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
-    </div>
+function BannerForm({ initial, onClose }: { initial: Input; onClose: () => void }) {
+  const [form, setForm] = useState(initial);
+  const save = useAdminAction("banner.save", { success: "Banner publicado.", onDone: onClose });
+  const set = (changes: Partial<Input>) => setForm((current) => ({ ...current, ...changes }));
+  return (
+    <FormPanel
+      title={form.id ? "Editar banner" : "Novo banner"}
+      dirty={!same(form, initial)}
+      saving={save.isPending}
+      error={save.error}
+      onClose={onClose}
+      onSubmit={() => save.mutate(form)}
+    >
+      <TextField
+        label="Título"
+        name="title"
+        required
+        maxLength={160}
+        value={form.title}
+        onChange={(title) => set({ title })}
+      />
+      <TextAreaField
+        label="Subtítulo"
+        name="subtitle"
+        rows={2}
+        maxLength={400}
+        value={form.subtitle ?? ""}
+        onChange={(subtitle) => set({ subtitle })}
+      />
+      <SelectField
+        label="Onde aparece"
+        name="location"
+        value={form.location}
+        options={places}
+        onChange={(location) => set({ location })}
+      />
+      <ImageUploadField value={form.image ?? ""} onChange={(image) => set({ image })} />
+      <div className="grid grid-cols-2 gap-4">
+        <TextField
+          label="Texto do botão"
+          name="ctaText"
+          maxLength={40}
+          value={form.ctaText ?? ""}
+          onChange={(ctaText) => set({ ctaText })}
+        />
+        <TextField
+          label="Link"
+          name="link"
+          value={form.link ?? ""}
+          onChange={(link) => set({ link })}
+        />
+        <TextField
+          label="Começa em"
+          name="startDate"
+          type="date"
+          value={form.startDate ?? ""}
+          onChange={(startDate) => set({ startDate })}
+        />
+        <TextField
+          label="Termina em"
+          name="endDate"
+          type="date"
+          value={form.endDate ?? ""}
+          onChange={(endDate) => set({ endDate })}
+        />
+      </div>
+      <NumberField
+        label="Ordem"
+        name="order"
+        value={form.order}
+        onChange={(value) => set({ order: value ?? 0 })}
+      />
+      <SwitchField label="Ativo" checked={form.active} onChange={(active) => set({ active })} />
+    </FormPanel>
   );
 }

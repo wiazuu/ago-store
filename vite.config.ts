@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import viteReact from "@vitejs/plugin-react";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
@@ -5,7 +6,11 @@ import { nitro } from "nitro/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  resolve: { tsconfigPaths: true },
+  resolve: {
+    tsconfigPaths: true,
+    // O empacotador do servidor quebra a versão CommonJS da tslib, usada pelos diálogos do Radix.
+    alias: { tslib: fileURLToPath(import.meta.resolve("tslib/tslib.es6.mjs")) },
+  },
   plugins: [
     tanstackStart({ server: { entry: "server" }, importProtection: { behavior: "error" } }),
     nitro({

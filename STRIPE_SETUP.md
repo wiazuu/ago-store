@@ -13,17 +13,27 @@ stripe listen --forward-to localhost:8080/api/stripe-webhook
 ```
 
 4. Copie o `whsec_...` exibido pela CLI para `STRIPE_WEBHOOK_SECRET`.
-5. Habilite Cartão e, conforme a disponibilidade da conta brasileira, Pix/Boleto no painel da Stripe.
+5. Habilite Cartão e, conforme a disponibilidade da conta brasileira, Pix no painel da Stripe. Veja abaixo o cuidado com boleto.
 
 O endpoint recebe estes eventos:
 
 - `checkout.session.completed`
 - `checkout.session.async_payment_succeeded`
 - `checkout.session.async_payment_failed`
+- `checkout.session.expired`
+- `refund.created`
+- `refund.updated`
+- `charge.refunded`
 - `customer.subscription.updated`
 - `customer.subscription.deleted`
 - `invoice.upcoming`
 - `invoice.payment_failed`
+
+Os quatro últimos só servem às assinaturas antigas. Mantenha-os até a última terminar.
+
+### Boleto
+
+Um boleto emitido mantém o estoque reservado até ser pago ou vencer. Antes de habilitar, defina no painel da Stripe um vencimento curto, ou deixe o boleto desligado.
 
 ## Cloudflare
 
@@ -40,4 +50,4 @@ No painel Stripe, registre o endpoint HTTPS de produção:
 https://SEU-DOMINIO/api/stripe-webhook
 ```
 
-Pedidos, clientes, assinaturas e eventos da Stripe são persistidos no PostgreSQL. O `localStorage` é usado somente para preservar o carrinho e preferências de navegação no dispositivo.
+Pedidos, clientes, assinaturas antigas e eventos da Stripe são persistidos no PostgreSQL. O `localStorage` é usado somente para preservar o carrinho e preferências de navegação no dispositivo.

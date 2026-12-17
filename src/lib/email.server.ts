@@ -3,7 +3,7 @@ import { desc, eq, inArray } from "drizzle-orm";
 import { Resend } from "resend";
 import { customerUsers, emailDeliveries, shopOrders } from "@/db/schema";
 import { getDatabase, hasDatabase } from "@/db/client.server";
-import { readAdminContent } from "@/lib/admin-content.server";
+import { customerVerificationUrl } from "@/lib/customer-verification.server";
 
 type EmailMessage = {
   eventKey: string;
@@ -147,16 +147,16 @@ export async function sendCustomerWelcomeEmail(input: {
   retry?: boolean;
 }) {
   const title = "Bem-vindo à agô!";
-  const storeUrl = process.env.PUBLIC_SITE_URL || "https://agogf.com.br";
-  const body = `<p>Olá, ${escapeHtml(input.name)}.</p><p>Sua conta foi criada com sucesso. Agora você pode entrar na loja com seu e-mail e senha.</p><p style="margin:28px 0"><a href="${escapeHtml(storeUrl)}" style="display:inline-block;background:#f5a623;color:#27241f;text-decoration:none;font-weight:800;padding:14px 22px;border-radius:999px">Conhecer o cardápio</a></p>`;
+  const confirmUrl = customerVerificationUrl(input.id, input.to);
+  const body = `<p>Olá, ${escapeHtml(input.name)}.</p><p>Sua conta foi criada. Confirme seu e-mail para reunir nela também os pedidos que você já fez como visitante.</p><p style="margin:28px 0"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#f5a623;color:#27241f;text-decoration:none;font-weight:800;padding:14px 22px;border-radius:999px">Confirmar meu e-mail</a></p><p style="font-size:13px;color:#6f685f">Se você não criou esta conta, ignore a mensagem.</p>`;
   return sendTransactionalEmail(
     {
       eventKey: `customer-welcome:${input.id}`,
       type: "customer.welcome",
       to: input.to,
       subject: title,
-      html: layout(title, body, "Sua conta na agô foi criada"),
-      text: `Olá, ${input.name}. Sua conta na loja agô foi criada com sucesso. Acesse ${storeUrl}.`,
+      html: layout(title, body, "Confirme seu e-mail para concluir o cadastro"),
+      text: `Olá, ${input.name}. Sua conta na loja agô foi criada. Confirme seu e-mail em ${confirmUrl}.`,
     },
     { retry: input.retry },
   );
@@ -166,20 +166,79 @@ type OrderEmail = {
   id: string;
   customer: unknown;
   delivery: unknown;
+  items: unknown;
   totalCents: number;
   status: string;
 };
+
+const orderEmailContent = {
+  paid: {
+    subject: "Pagamento confirmado: seu pedido foi recebido",
+    heading: "Pedido confirmado!",
+    message: "O pagamento foi aprovado e sua compra já entrou na fila de separação.",
+  },
+  preparing: {
+    subject: "Seu pedido está em separação",
+    heading: "Estamos separando seu pedido",
+    message: "Nossa equipe já está separando e conferindo os itens da sua compra.",
+  },
+  ready: {
+    subject: "Seu pedido está pronto para retirada",
+    heading: "Tudo pronto!",
+    message: "Seu pedido está embalado e esperando por você no endereço de retirada.",
+  },
+  out_for_delivery: {
+    subject: "Seu pedido está a caminho",
+    heading: "Seu pedido foi enviado",
+    message: "A entrega já saiu da loja e deve chegar no período combinado.",
+  },
+  delivered: {
+    subject: "Pedido entregue",
+    heading: "Chegou!",
+    message: "Seu pedido foi marcado como entregue. Esperamos que você aproveite cada produto.",
+  },
+  picked_up: {
+    subject: "Pedido retirado",
+    heading: "Pedido retirado!",
+    message: "A retirada do seu pedido foi registrada. Obrigado por comprar com a gente.",
+  },
+  returned: {
+    subject: "Recebemos a devolução do seu pedido",
+    heading: "Devolução registrada",
+    message: "Os produtos voltaram para a loja. Nossa equipe vai seguir com o reembolso.",
+  },
+  cancelled: {
+    subject: "Seu pedido foi cancelado",
+    heading: "Pedido cancelado",
+    message:
+      "Seu pedido foi cancelado e nada será cobrado. Se você não esperava por isso, fale com nossa equipe.",
+  },
+  payment_failed: {
+    subject: "Não conseguimos confirmar seu pagamento",
+    heading: "Pagamento não confirmado",
+    message:
+      "O pagamento do seu pedido não foi concluído. Você pode voltar à loja e tentar novamente.",
+  },
+  refunded: {
+    subject: "Reembolso do pedido registrado",
+    heading: "Pedido reembolsado",
+    message:
+      "O reembolso do seu pedido foi registrado. O prazo para aparecer depende do meio de pagamento e da instituição financeira.",
+  },
+} as const;
+export type OrderEmailEvent = keyof typeof orderEmailContent;
+const isOrderEmailEvent = (value: string): value is OrderEmailEvent => value in orderEmailContent;
+
+function orderItems(items: unknown) {
+  return (Array.isArray(items) ? items : []).map((item) => {
+    const line = item as { name?: string; variantName?: string; qty?: number };
+    return `${line.qty ?? 1}x ${[line.name, line.variantName].filter(Boolean).join(" · ")}`;
+  });
+}
+
 export async function sendOrderStatusEmail(
   order: OrderEmail,
-  event:
-    | "paid"
-    | "preparing"
-    | "ready"
-    | "out_for_delivery"
-    | "delivered"
-    | "cancelled"
-    | "payment_failed"
-    | "refunded",
+  event: OrderEmailEvent,
   options: DeliveryOptions = {},
 ) {
   const customer = (order.customer && typeof order.customer === "object" ? order.customer : {}) as {
@@ -187,56 +246,12 @@ export async function sendOrderStatusEmail(
     email?: string;
   };
   if (!customer.email) return;
-  const content = {
-    paid: {
-      subject: "Pagamento confirmado — seu pedido foi recebido",
-      heading: "Pedido confirmado!",
-      message: "O pagamento foi aprovado e sua compra já entrou na nossa fila de preparação.",
-    },
-    preparing: {
-      subject: "Seu pedido está sendo preparado",
-      heading: "Tudo sendo preparado com carinho",
-      message: "Nossa equipe já está separando e preparando os itens do seu pedido.",
-    },
-    ready: {
-      subject: "Seu pedido está pronto",
-      heading: "Tudo pronto!",
-      message:
-        "Seu pedido está pronto para a próxima etapa. Se escolheu retirada, confira a orientação da equipe.",
-    },
-    out_for_delivery: {
-      subject: "Sua marmita está quase chegando!",
-      heading: "Seu pedido saiu para entrega",
-      message: "Pode se preparar: sua comida está a caminho e deve chegar em breve.",
-    },
-    delivered: {
-      subject: "Pedido entregue — bom apetite!",
-      heading: "Chegou!",
-      message: "Seu pedido foi marcado como entregue. Esperamos que você aproveite cada refeição.",
-    },
-    cancelled: {
-      subject: "Atualização sobre o cancelamento do pedido",
-      heading: "Pedido cancelado",
-      message:
-        "Seu pedido foi cancelado. Se você não esperava por isso, fale com nossa equipe para verificarmos.",
-    },
-    payment_failed: {
-      subject: "Não conseguimos confirmar seu pagamento",
-      heading: "Pagamento não confirmado",
-      message:
-        "O pagamento do seu pedido não foi concluído. Você pode voltar à loja e tentar novamente.",
-    },
-    refunded: {
-      subject: "Reembolso do pedido registrado",
-      heading: "Pedido reembolsado",
-      message:
-        "O reembolso do seu pedido foi registrado. O prazo para aparecer depende do meio de pagamento e da instituição financeira.",
-    },
-  }[event];
+  const content = orderEmailContent[event];
+  const items = orderItems(order.items);
   const total = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(
     order.totalCents / 100,
   );
-  const body = `<p>Olá, ${escapeHtml(customer.name || "cliente")}.</p><p>${escapeHtml(content.message)}</p><div style="margin:24px 0;padding:18px;border-radius:16px;background:#fff6e6"><strong>Pedido:</strong> ${escapeHtml(order.id)}<br><strong>Total:</strong> ${escapeHtml(total)}</div>`;
+  const body = `<p>Olá, ${escapeHtml(customer.name || "cliente")}.</p><p>${escapeHtml(content.message)}</p><div style="margin:24px 0;padding:18px;border-radius:16px;background:#fff6e6"><strong>Pedido:</strong> ${escapeHtml(order.id)}<br><strong>Total:</strong> ${escapeHtml(total)}</div><ul style="margin:0;padding-left:18px;line-height:1.7">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`;
   return sendTransactionalEmail(
     {
       eventKey: `order:${order.id}:${event}`,
@@ -245,7 +260,7 @@ export async function sendOrderStatusEmail(
       to: customer.email,
       subject: content.subject,
       html: layout(content.heading, body, content.subject),
-      text: `Olá, ${customer.name || "cliente"}. ${content.message} Pedido ${order.id}, total ${total}.`,
+      text: `Olá, ${customer.name || "cliente"}. ${content.message} Pedido ${order.id}, total ${total}. Itens: ${items.join(", ")}.`,
     },
     options,
   );
@@ -270,7 +285,7 @@ export async function sendNewOrderAdminEmail(order: OrderEmail, options: Deliver
       subject: `Novo pedido pago — ${order.id}`,
       html: layout(
         "Novo pedido pago",
-        `<p><strong>${escapeHtml(customer.name || "Cliente")}</strong> concluiu um pedido de <strong>${escapeHtml(total)}</strong>.</p><p>WhatsApp: ${escapeHtml(customer.phone || "não informado")}</p><p>Abra o painel para conferir data, período e produção.</p>`,
+        `<p><strong>${escapeHtml(customer.name || "Cliente")}</strong> concluiu um pedido de <strong>${escapeHtml(total)}</strong>.</p><p>WhatsApp: ${escapeHtml(customer.phone || "não informado")}</p><p>Abra o painel para conferir a data e começar a separação.</p>`,
         `Novo pedido ${order.id}`,
       ),
       text: `Novo pedido pago ${order.id}, cliente ${customer.name || "Cliente"}, total ${total}, WhatsApp ${customer.phone || "não informado"}.`,
@@ -290,7 +305,7 @@ export async function sendSubscriptionStatusEmail(input: {
       subject: "Sua assinatura Agô será renovada em breve",
       heading: "Próxima renovação",
       message:
-        "Sua próxima cobrança e ciclo de refeições estão chegando. Confira seus dados e preferências na sua conta.",
+        "A próxima cobrança da sua assinatura está chegando. Para pausar ou cancelar antes dela, abra a sua conta.",
     },
     payment_failed: {
       subject: "Atenção ao pagamento da sua assinatura",
@@ -301,7 +316,8 @@ export async function sendSubscriptionStatusEmail(input: {
     paused: {
       subject: "Sua assinatura Agô foi pausada",
       heading: "Assinatura pausada",
-      message: "A pausa da sua assinatura foi registrada. Você pode retomar pela área Minha conta.",
+      message:
+        "A pausa da sua assinatura foi registrada. Se precisar de ajuda, fale com a nossa equipe.",
     },
     resumed: {
       subject: "Sua assinatura Agô foi retomada",
@@ -312,7 +328,7 @@ export async function sendSubscriptionStatusEmail(input: {
       subject: "Cancelamento da assinatura Agô",
       heading: "Assinatura cancelada",
       message:
-        "O cancelamento da sua assinatura foi registrado. Pedidos já pagos ou em produção seguem as regras de cancelamento da loja.",
+        "O cancelamento da sua assinatura foi registrado. Pedidos já pagos seguem as regras de cancelamento da loja.",
     },
   }[input.event];
   const accountUrl = `${process.env.PUBLIC_SITE_URL || "https://agogf.com.br"}/minha-conta`;
@@ -330,8 +346,26 @@ export async function sendSubscriptionStatusEmail(input: {
   });
 }
 
+/** Dinheiro entrou para um pedido já encerrado: alguém precisa devolver. */
+export async function sendLatePaymentAdminEmail(order: OrderEmail) {
+  const to = process.env.ADMIN_NOTIFICATION_EMAIL || process.env.ADMIN_INITIAL_EMAIL;
+  if (!to) return;
+  const title = `Reembolso necessário: ${order.id}`;
+  const message =
+    "O pagamento deste pedido foi confirmado depois que ele já tinha sido encerrado. O estoque não foi baixado. Abra o pedido no painel e faça o reembolso.";
+  return sendTransactionalEmail({
+    eventKey: `admin:late-payment:${order.id}`,
+    type: "admin.late_payment",
+    orderId: order.id,
+    to,
+    subject: title,
+    html: layout(title, `<p>${message}</p>`, title),
+    text: `${title}. ${message}`,
+  });
+}
+
 export async function sendLowStockEmail(input: {
-  productId: string;
+  variantId: string;
   productName: string;
   stock: number;
   retry?: boolean;
@@ -341,7 +375,8 @@ export async function sendLowStockEmail(input: {
   const title = `Estoque baixo: ${input.productName}`;
   return sendTransactionalEmail(
     {
-      eventKey: `stock:${input.productId}:${input.stock}`,
+      // No máximo um aviso por variação a cada dia.
+      eventKey: `stock:${input.variantId}:${new Date().toISOString().slice(0, 10)}`,
       type: "inventory.low",
       to,
       subject: title,
@@ -356,17 +391,6 @@ export async function sendLowStockEmail(input: {
   );
 }
 
-const retryableOrderEvents = new Set([
-  "paid",
-  "preparing",
-  "ready",
-  "out_for_delivery",
-  "delivered",
-  "cancelled",
-  "payment_failed",
-  "refunded",
-]);
-
 export async function retryFailedTransactionalEmails() {
   if (!hasDatabase()) return { attempted: 0, sent: 0, failed: 0, skipped: 0 };
   const db = getDatabase();
@@ -376,7 +400,6 @@ export async function retryFailedTransactionalEmails() {
     .where(inArray(emailDeliveries.status, ["failed", "configuration_missing"]))
     .orderBy(desc(emailDeliveries.createdAt))
     .limit(200);
-  const content = await readAdminContent();
   let sent = 0;
   let failed = 0;
   let skipped = 0;
@@ -385,7 +408,7 @@ export async function retryFailedTransactionalEmails() {
     let result: { sent: boolean; reason?: string } | void;
     if (delivery.type.startsWith("order.") && delivery.orderId) {
       const event = delivery.type.slice("order.".length);
-      if (!retryableOrderEvents.has(event)) {
+      if (!isOrderEmailEvent(event)) {
         skipped++;
         continue;
       }
@@ -398,19 +421,7 @@ export async function retryFailedTransactionalEmails() {
         skipped++;
         continue;
       }
-      result = await sendOrderStatusEmail(
-        order[0],
-        event as
-          | "paid"
-          | "preparing"
-          | "ready"
-          | "out_for_delivery"
-          | "delivered"
-          | "cancelled"
-          | "payment_failed"
-          | "refunded",
-        { retry: true },
-      );
+      result = await sendOrderStatusEmail(order[0], event, { retry: true });
     } else if (delivery.type === "admin.new_order" && delivery.orderId) {
       const order = await db
         .select()
@@ -437,21 +448,6 @@ export async function retryFailedTransactionalEmails() {
         id: customer[0].id,
         to: customer[0].email,
         name: customer[0].name,
-        retry: true,
-      });
-    } else if (delivery.type === "inventory.low") {
-      const parts = delivery.eventKey.split(":");
-      const productId = parts[1] || "";
-      const stock = Number(parts[2]);
-      const product = content.data.products.find((item) => item.id === productId);
-      if (!product || !Number.isFinite(stock)) {
-        skipped++;
-        continue;
-      }
-      result = await sendLowStockEmail({
-        productId,
-        productName: product.name,
-        stock,
         retry: true,
       });
     } else {

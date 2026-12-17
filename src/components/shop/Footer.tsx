@@ -8,19 +8,19 @@ import {
   ShieldCheck,
   Youtube,
 } from "lucide-react";
-import { useAppearance, useCategories, useInstitutional } from "@/store/admin-store";
 import { BrandLogo } from "@/components/shop/BrandLogo";
-import { useInitialPublicContent } from "@/components/PublicContentProvider";
+import { whatsappUrl } from "@/lib/format";
+import { useStoreContent } from "@/hooks/use-store-content";
 
 export function Footer() {
-  const initialContent = useInitialPublicContent();
-  const storedCategories = useCategories();
-  const storedInstitutional = useInstitutional();
-  const storedAppearance = useAppearance();
-  const categories = initialContent?.categories ?? storedCategories;
-  const institutional = initialContent?.institutional ?? storedInstitutional;
-  const appearance = initialContent?.appearance ?? storedAppearance;
+  const { categories, institutional, appearance } = useStoreContent();
   const whatsapp = institutional.support.whatsapp.replace(/\D/g, "");
+  const hasSupport = Boolean(
+    whatsapp ||
+    institutional.support.email ||
+    institutional.support.hours ||
+    institutional.deliveryArea,
+  );
 
   return (
     <footer className="mt-16 overflow-hidden bg-charcoal text-cream sm:mt-24">
@@ -33,7 +33,7 @@ export function Footer() {
               </h2>
             </div>
             <a
-              href={`https://wa.me/55${whatsapp}`}
+              href={whatsappUrl(whatsapp)}
               target="_blank"
               rel="noreferrer"
               className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-primary px-6 text-sm font-bold text-charcoal transition hover:-translate-y-0.5 hover:brightness-95"
@@ -75,18 +75,18 @@ export function Footer() {
         </div>
 
         <div>
-          <h3 className="font-display text-lg">Cardápio</h3>
+          <h3 className="font-display text-lg">Empório</h3>
           <ul className="mt-4 space-y-2.5 text-sm text-cream/70">
             <li>
               <Link
-                to="/emporio"
+                to="/produtos"
                 className="font-semibold text-primary transition hover:text-cream"
               >
-                Empório
+                Todos os produtos
               </Link>
             </li>
             {categories
-              .filter((category) => category.active)
+              .filter((category) => category.showInMenu)
               .slice(0, 6)
               .map((category) => (
                 <li key={category.id}>
@@ -102,31 +102,33 @@ export function Footer() {
           </ul>
         </div>
 
-        <div>
-          <h3 className="font-display text-lg">Atendimento</h3>
-          <ul className="mt-4 space-y-2.5 text-sm text-cream/70">
-            {institutional.support.email && (
-              <li>
-                <a href={`mailto:${institutional.support.email}`} className="hover:text-primary">
-                  {institutional.support.email}
-                </a>
-              </li>
-            )}
-            {whatsapp && (
-              <li>
-                <a href={`https://wa.me/55${whatsapp}`} className="hover:text-primary">
-                  {institutional.support.whatsapp}
-                </a>
-              </li>
-            )}
-            {institutional.support.hours && <li>{institutional.support.hours}</li>}
-            {institutional.deliveryArea && (
-              <li className="pt-2 text-xs leading-relaxed text-cream/50">
-                {institutional.deliveryArea}
-              </li>
-            )}
-          </ul>
-        </div>
+        {hasSupport && (
+          <div>
+            <h3 className="font-display text-lg">Atendimento</h3>
+            <ul className="mt-4 space-y-2.5 text-sm text-cream/70">
+              {institutional.support.email && (
+                <li>
+                  <a href={`mailto:${institutional.support.email}`} className="hover:text-primary">
+                    {institutional.support.email}
+                  </a>
+                </li>
+              )}
+              {whatsapp && (
+                <li>
+                  <a href={whatsappUrl(whatsapp)} className="hover:text-primary">
+                    {institutional.support.whatsapp}
+                  </a>
+                </li>
+              )}
+              {institutional.support.hours && <li>{institutional.support.hours}</li>}
+              {institutional.deliveryArea && (
+                <li className="pt-2 text-xs leading-relaxed text-cream/60">
+                  {institutional.deliveryArea}
+                </li>
+              )}
+            </ul>
+          </div>
+        )}
 
         {institutional.paymentMethods && (
           <div>
@@ -149,7 +151,7 @@ export function Footer() {
       </div>
 
       <div className="border-t border-cream/10">
-        <div className="container-page flex flex-col gap-3 py-6 text-xs text-cream/45 sm:flex-row sm:items-center sm:justify-between">
+        <div className="container-page flex flex-col gap-3 py-6 text-xs text-cream/60 sm:flex-row sm:items-center sm:justify-between">
           <span>
             © {new Date().getFullYear()} {appearance.brandName}. Todos os direitos reservados.
           </span>

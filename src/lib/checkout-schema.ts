@@ -1,40 +1,47 @@
 import { z } from "zod";
+import { digitsOnly } from "@/lib/text";
 
-const digits = (value: string) => value.replace(/\D/g, "");
+export const MAX_ITEM_QUANTITY = 99;
+
+const itemsSchema = z
+  .array(
+    z.object({
+      variantId: z.string().uuid(),
+      qty: z.number().int().min(1).max(MAX_ITEM_QUANTITY),
+    }),
+  )
+  .max(50);
+const attemptId = z.string().regex(/^[a-zA-Z0-9-]{8,64}$/);
+
+export const quoteRequestSchema = z.object({
+  items: itemsSchema,
+  coupon: z.string().trim().max(40).nullable().optional(),
+  fulfillmentType: z.enum(["delivery", "pickup"]).default("delivery"),
+  cep: z.string().trim().max(12).optional().default(""),
+});
+export type QuoteRequest = z.input<typeof quoteRequestSchema>;
 
 export const checkoutRequestSchema = z.object({
-  attemptId: z.string().regex(/^[a-zA-Z0-9-]{8,64}$/),
-  items: z
-    .array(
-      z.object({
-        productId: z.string().min(1).max(80),
-        qty: z.number().int().min(1).max(20),
-        selections: z
-          .array(
-            z.object({
-              productId: z.string().min(1).max(80),
-              qty: z.number().int().min(1).max(100),
-            }),
-          )
-          .max(100)
-          .optional(),
-      }),
-    )
-    .min(1)
-    .max(50),
+  attemptId,
+  // Tentativa anterior que o cliente abandonou na página da Stripe.
+  replacesAttemptId: attemptId.nullable().optional(),
+  // Total exibido ao cliente. Se o preço mudou no meio do caminho, pedimos nova confirmação.
+  expectedTotalCents: z.number().int().min(0).optional(),
+  items: itemsSchema.min(1),
   coupon: z.string().trim().max(40).nullable().optional(),
-  subscriptionInterval: z.enum(["weekly", "monthly", "quarterly"]).nullable().optional(),
   customer: z.object({
     name: z.string().trim().min(3).max(100),
-    email: z.string().trim().email().max(150),
+    email: z.string().trim().toLowerCase().email().max(150),
     phone: z
       .string()
       .trim()
-      .refine((value) => digits(value).length >= 10, "Telefone inválido"),
+      .max(30)
+      .refine((value) => digitsOnly(value).length >= 10, "Telefone inválido"),
     cpf: z
       .string()
       .trim()
-      .refine((value) => digits(value).length === 11, "CPF inválido"),
+      .max(20)
+      .refine((value) => digitsOnly(value).length === 11, "CPF inválido"),
   }),
   delivery: z
     .object({
@@ -46,30 +53,24 @@ export const checkoutRequestSchema = z.object({
       number: z.string().trim().max(20).default(""),
       complement: z.string().trim().max(80).optional().default(""),
       district: z.string().trim().max(80).default(""),
-      city: z.string().trim().max(80).default("Manaus"),
+      city: z.string().trim().max(80).default(""),
       state: z
         .string()
         .trim()
-        .length(2)
+        .max(2)
+        .default("")
         .transform((value) => value.toUpperCase()),
       notes: z.string().trim().max(240).optional().default(""),
     })
     .superRefine((delivery, context) => {
       if (delivery.fulfillmentType === "pickup") return;
-      if (digits(delivery.cep).length !== 8)
-        context.addIssue({ code: "custom", path: ["cep"], message: "CEP inválido" });
-      if (delivery.street.length < 3)
-        context.addIssue({ code: "custom", path: ["street"], message: "Informe a rua" });
-      if (!delivery.number)
-        context.addIssue({ code: "custom", path: ["number"], message: "Informe o número" });
-      if (delivery.district.length < 2)
-        context.addIssue({ code: "custom", path: ["district"], message: "Informe o bairro" });
-      if (delivery.city.toLocaleLowerCase("pt-BR") !== "manaus" || delivery.state !== "AM")
-        context.addIssue({
-          code: "custom",
-          path: ["city"],
-          message: "As entregas estão disponíveis somente em Manaus/AM",
-        });
+      const require = (valid: boolean, path: string, message: string) => {
+        if (!valid) context.addIssue({ code: "custom", path: [path], message });
+      };
+      require(digitsOnly(delivery.cep).length === 8, "cep", "CEP inválido");
+      require(delivery.street.length >= 3, "street", "Informe a rua");
+      require(Boolean(delivery.number), "number", "Informe o número");
+      require(delivery.district.length >= 2, "district", "Informe o bairro");
     }),
 });
 

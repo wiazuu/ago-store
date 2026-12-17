@@ -4,7 +4,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useShopStore } from "@/store/shop-store";
-export const Route = createFileRoute("/cadastro")({ component: RegisterPage });
+export const Route = createFileRoute("/cadastro")({
+  head: () => ({ meta: [{ title: "Criar conta | agô" }, { name: "robots", content: "noindex" }] }),
+  component: RegisterPage,
+});
 function RegisterPage() {
   const [form, setForm] = useState({
     name: "",

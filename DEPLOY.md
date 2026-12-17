@@ -1,5 +1,7 @@
 # Publicação da loja agô
 
+> **Já tem a loja de refeições no ar?** Leia [docs/MIGRACAO_EMPORIO.md](./docs/MIGRACAO_EMPORIO.md) antes de publicar. O contêiner migra o banco ao iniciar.
+
 ## Arquitetura inicial sem mensalidade
 
 - Render Free: frontend e backend juntos, construídos pelo `Dockerfile`.
@@ -39,26 +41,15 @@ Crie um repositório privado no GitHub, GitLab ou Bitbucket. Esta pasta ainda pr
 6. Em **Environment**, crie `PUBLIC_SITE_URL` com essa URL exata e faça novo deploy.
 7. Teste `/api/health`; a resposta deve ter `{"status":"ok"}`.
 
-## 4. Importar o conteúdo local atual
+## 4. Primeiro acesso
 
-No PowerShell, dentro do projeto, execute usando a mesma URL do Neon:
-
-```powershell
-$env:DATABASE_URL='cole-a-url-do-neon-aqui'
-$env:DATABASE_SSL='true'
-npm run db:migrate
-npm run db:import-local
-Remove-Item Env:DATABASE_URL
-Remove-Item Env:DATABASE_SSL
-```
-
-Depois teste a home, Empório, login administrativo, publicação, cadastro de cliente e checkout.
+A loja começa vazia. Entre no painel e cadastre categorias, produtos, regiões de entrega e a foto do banner. Depois teste a página inicial, a busca, o cadastro de cliente e o checkout.
 
 ## 5. Stripe
 
 1. Use chaves de teste até concluir compras ponta a ponta.
 2. No Stripe Dashboard, crie um webhook para `https://SEU-SITE.onrender.com/api/stripe-webhook`.
-3. Selecione `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.upcoming` e `invoice.payment_failed`.
+3. Selecione os eventos listados em [STRIPE_SETUP.md](./STRIPE_SETUP.md).
 4. Copie o segredo `whsec_...` para `STRIPE_WEBHOOK_SECRET` no Render.
 5. Faça um pagamento de teste e confirme que o pedido aparece no painel.
 6. Quando o domínio estiver ativo, crie o endpoint equivalente para `https://agogf.com.br/api/stripe-webhook` antes de remover o endereço antigo.
@@ -70,7 +61,7 @@ Depois teste a home, Empório, login administrativo, publicação, cadastro de c
 3. Configure no Render `RESEND_API_KEY`, `EMAIL_FROM` e `EMAIL_REPLY_TO`.
 4. Teste o cadastro e **Esqueci minha senha** de clientes em `/esqueci-senha`.
 5. Teste também a recuperação administrativa em `/central-agons-92x/esqueci-senha`.
-6. Em um pedido de teste, altere o status para preparação, saiu para entrega e entregue; confira cada e-mail.
+6. Em um pedido de teste, avance por separação, embalado, enviado e entregue; confira cada e-mail.
 
 ## 7. Domínio e HTTPS
 
@@ -83,7 +74,7 @@ Depois teste a home, Empório, login administrativo, publicação, cadastro de c
 ## 8. Atualizações futuras
 
 1. Faça a alteração local.
-2. Rode `npm run typecheck` e `npm run build`.
+2. Rode `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` e `npm run test:e2e`.
 3. Faça commit e envie para a branch conectada.
 4. O Render fará o novo deploy e aplicará migrações pendentes.
 5. Confira `/api/health` e faça um teste rápido do painel e do checkout.

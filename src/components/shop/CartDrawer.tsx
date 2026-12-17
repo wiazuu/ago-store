@@ -1,187 +1,229 @@
-import { X, Minus, Plus, Trash2, Tag } from "lucide-react";
 import { Link } from "@tanstack/react-router";
-import { useShopStore, useCartSubtotal } from "@/store/shop-store";
-import { useAdminStore } from "@/store/admin-store";
-import { brl } from "@/lib/format";
-import { Button } from "@/components/ui/button";
+import { ShoppingBag, Tag, Trash2, X } from "lucide-react";
 import { useState } from "react";
-import { useEffect, useMemo } from "react";
-import { calculateOrderSummary } from "@/lib/commerce";
+import { Button } from "@/components/ui/button";
+import { ProductImage } from "@/components/shop/ProductImage";
+import { QuantityPicker } from "@/components/shop/QuantityPicker";
+import { SidePanel } from "@/components/shop/SidePanel";
+import { useCartQuote } from "@/hooks/use-cart-quote";
+import { money } from "@/lib/format";
+import { useShopStore } from "@/store/shop-store";
 
 export function CartDrawer() {
-  const open = useShopStore((s) => s.drawerOpen);
-  const close = useShopStore((s) => s.closeDrawer);
-  const items = useShopStore((s) => s.items);
-  const setQty = useShopStore((s) => s.setQty);
-  const remove = useShopStore((s) => s.remove);
-  const coupon = useShopStore((s) => s.coupon);
-  const setCoupon = useShopStore((s) => s.setCoupon);
-  const subtotal = useCartSubtotal();
-  const coupons = useAdminStore((s) => s.coupons);
-  const [couponInput, setCouponInput] = useState(coupon ?? "");
-  const [error, setError] = useState<string | null>(null);
+  const open = useShopStore((state) => state.drawerOpen);
+  const close = useShopStore((state) => state.closeDrawer);
+  const items = useShopStore((state) => state.items);
+  const setQty = useShopStore((state) => state.setQty);
+  const remove = useShopStore((state) => state.remove);
+  const { quote, isError, isFetching, refetch } = useCartQuote({ enabled: open });
 
-  const lines = useMemo(
-    () =>
-      items.map((item) => ({ productId: item.productId, qty: item.qty, unitPrice: item.price })),
-    [items],
-  );
-  const summary = calculateOrderSummary({
-    lines,
-    couponCode: coupon,
-    coupons,
-    freeShippingMin: 0,
-    fulfillmentType: "pickup",
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = "";
-    };
-  }, [open]);
-
-  const apply = () => {
-    setError(null);
-    const candidate = calculateOrderSummary({
-      lines,
-      couponCode: couponInput,
-      coupons,
-      freeShippingMin: 0,
-      fulfillmentType: "pickup",
-    });
-    if (candidate.error || !candidate.coupon) return setError(candidate.error ?? "Cupom inválido.");
-    setCoupon(candidate.coupon.code);
-  };
-
-  if (!open) return null;
+  const unavailable = quote?.unavailable ?? [];
+  const blocked =
+    unavailable.some((id) => items.some((item) => item.variantId === id)) ||
+    (quote?.lines.some((line) => line.problem) ?? false);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40" onClick={close}>
-      <aside
-        className="absolute bottom-0 right-0 top-0 flex w-full max-w-md flex-col bg-background shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Sua sacola"
-      >
-        <div className="flex items-center justify-between p-5 border-b">
-          <div className="font-display text-xl">Sua sacola</div>
-          <button onClick={close}>
-            <X className="w-5 h-5" />
-          </button>
-        </div>
+    <SidePanel
+      open={open}
+      onOpenChange={(value) => !value && close()}
+      side="right"
+      label="Sua sacola"
+    >
+      <div className="flex items-center justify-between border-b p-5">
+        <h2 className="font-display text-xl">Sua sacola</h2>
+        <button
+          type="button"
+          onClick={close}
+          aria-label="Fechar sacola"
+          className="grid h-10 w-10 place-items-center rounded-full hover:bg-muted"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
 
-        {items.length === 0 ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
-            <div className="w-20 h-20 rounded-full bg-muted flex items-center justify-center text-3xl">
-              🛒
-            </div>
-            <div className="font-display text-lg">Sua sacola está vazia</div>
-            <p className="text-sm text-muted-foreground">Adicione refeições e monte seu kit</p>
-            <Button onClick={close} className="rounded-full mt-2">
-              Explorar cardápio
-            </Button>
+      {items.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+          <div className="flex h-20 w-20 items-center justify-center rounded-full bg-muted">
+            <ShoppingBag className="h-8 w-8 text-muted-foreground" />
           </div>
-        ) : (
-          <>
-            <div className="border-b bg-muted/50 px-5 py-3 text-center text-xs text-muted-foreground">
-              Entrega em toda Manaus por R$ 15 · retirada gratuita
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {items.map((i) => (
-                <div key={i.productId} className="flex gap-3">
-                  <img src={i.image} alt={i.name} className="w-20 h-20 rounded-xl object-cover" />
-                  <div className="flex-1 flex flex-col">
-                    <div className="text-sm font-medium leading-tight">{i.name}</div>
-                    <div className="text-sm text-muted-foreground">{brl(i.price)}</div>
-                    {i.selections?.length ? (
-                      <div className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
-                        {i.selections.map((item) => `${item.qty}× ${item.name}`).join(" · ")}
-                      </div>
-                    ) : null}
-                    {i.subscriptionInterval && (
-                      <div className="mt-1 text-[11px] font-bold text-secondary">
-                        Assinatura{" "}
-                        {i.subscriptionInterval === "weekly"
-                          ? "semanal"
-                          : i.subscriptionInterval === "monthly"
-                            ? "mensal"
-                            : "trimestral"}
-                      </div>
+          <div className="font-display text-lg">Sua sacola está vazia</div>
+          <p className="text-sm text-muted-foreground">
+            Escolha seus produtos e eles aparecem aqui
+          </p>
+          <Button asChild className="mt-2">
+            <Link to="/produtos" onClick={close}>
+              Explorar produtos
+            </Link>
+          </Button>
+        </div>
+      ) : (
+        <>
+          <ul className="flex-1 space-y-4 overflow-y-auto p-5">
+            {items.map((item) => {
+              const problem = unavailable.includes(item.variantId)
+                ? "Este item saiu do catálogo."
+                : quote?.lines.find((line) => line.variantId === item.variantId)?.problem;
+              return (
+                <li key={item.variantId} className="flex gap-3">
+                  <Link
+                    to="/produto/$slug"
+                    params={{ slug: item.slug }}
+                    onClick={close}
+                    tabIndex={-1}
+                    aria-hidden
+                    className="h-20 w-20 shrink-0 overflow-hidden rounded-xl bg-muted"
+                  >
+                    <ProductImage src={item.image} alt="" />
+                  </Link>
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <Link
+                      to="/produto/$slug"
+                      params={{ slug: item.slug }}
+                      onClick={close}
+                      className="text-sm font-medium leading-tight hover:text-primary-dark"
+                    >
+                      {item.name}
+                    </Link>
+                    {item.variantName && (
+                      <div className="text-xs text-muted-foreground">{item.variantName}</div>
                     )}
-                    <div className="mt-auto flex items-center justify-between">
-                      <div className="flex items-center border rounded-full">
-                        <button onClick={() => setQty(i.productId, i.qty - 1)} className="p-1.5">
-                          <Minus className="w-3 h-3" />
-                        </button>
-                        <span className="px-2 text-sm">{i.qty}</span>
-                        <button onClick={() => setQty(i.productId, i.qty + 1)} className="p-1.5">
-                          <Plus className="w-3 h-3" />
-                        </button>
-                      </div>
+                    <div className="text-sm text-muted-foreground">{money(item.priceCents)}</div>
+                    {problem && (
+                      <p className="mt-1 text-xs font-semibold text-destructive" role="status">
+                        {problem}
+                      </p>
+                    )}
+                    <div className="mt-2 flex items-center justify-between">
+                      <QuantityPicker
+                        value={item.qty}
+                        max={item.maxQty}
+                        label={`Quantidade de ${item.name}`}
+                        onChange={(qty) => setQty(item.variantId, qty)}
+                      />
                       <button
-                        onClick={() => remove(i.productId)}
-                        className="text-muted-foreground hover:text-destructive"
+                        type="button"
+                        onClick={() => remove(item.variantId)}
+                        aria-label={`Remover ${item.name}`}
+                        className="grid h-9 w-9 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-destructive"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                </li>
+              );
+            })}
+          </ul>
 
-            <div className="border-t p-5 space-y-3">
-              <div className="flex gap-2">
-                <div className="relative flex-1">
-                  <Tag className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-                  <input
-                    value={couponInput}
-                    onChange={(e) => setCouponInput(e.target.value)}
-                    placeholder="Cupom"
-                    className="w-full pl-9 pr-3 py-2 rounded-full bg-muted text-sm outline-none focus:ring-2 focus:ring-primary/40"
-                  />
-                </div>
-                <Button variant="outline" onClick={apply} className="rounded-full">
-                  Aplicar
-                </Button>
+          <div className="space-y-3 border-t p-5">
+            <CouponField
+              error={quote?.summary.error ?? null}
+              applied={quote?.summary.coupon ?? null}
+            />
+            <dl className={`space-y-1 text-sm transition ${isFetching ? "opacity-60" : ""}`}>
+              <div className="flex justify-between">
+                <dt className="text-muted-foreground">Subtotal</dt>
+                <dd>{quote ? money(quote.summary.subtotalCents) : "…"}</dd>
               </div>
-              {error && <div className="text-xs text-destructive">{error}</div>}
-              {summary.coupon && (
-                <div className="text-xs text-secondary">Cupom {summary.coupon.code} aplicado</div>
+              <div className="flex justify-between">
+                <dt className="text-muted-foreground">Entrega ou retirada</dt>
+                <dd>Escolha na próxima etapa</dd>
+              </div>
+              {quote && quote.summary.discountCents > 0 && (
+                <div className="flex justify-between text-secondary">
+                  <dt>Desconto</dt>
+                  <dd>-{money(quote.summary.discountCents)}</dd>
+                </div>
               )}
-
-              <div className="space-y-1 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">Subtotal</span>
-                  <span>{brl(subtotal)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">Entrega/retirada</span>
-                  <span>Escolha no checkout</span>
-                </div>
-                {summary.discount > 0 && (
-                  <div className="flex justify-between text-secondary">
-                    <span>Desconto</span>
-                    <span>-{brl(summary.discount)}</span>
-                  </div>
-                )}
-                <div className="flex justify-between font-display text-lg pt-2 border-t">
-                  <span>Total</span>
-                  <span>{brl(summary.total)}</span>
-                </div>
+              <div className="flex justify-between border-t pt-2 font-display text-lg">
+                <dt>Total</dt>
+                <dd>{quote ? money(quote.summary.totalCents) : "…"}</dd>
               </div>
+            </dl>
+            {isError && (
+              <p className="text-xs text-destructive" role="alert">
+                Não foi possível conferir os preços.{" "}
+                <button
+                  type="button"
+                  className="font-bold underline"
+                  onClick={() => void refetch()}
+                >
+                  Tentar de novo
+                </button>
+              </p>
+            )}
+            {blocked ? (
+              <p
+                className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive"
+                role="status"
+              >
+                Ajuste os itens marcados para continuar.
+              </p>
+            ) : (
+              <Button asChild className="h-12 w-full text-base">
+                <Link to="/checkout" onClick={close}>
+                  Finalizar compra
+                </Link>
+              </Button>
+            )}
+          </div>
+        </>
+      )}
+    </SidePanel>
+  );
+}
 
-              <Link to="/checkout" onClick={close}>
-                <Button className="w-full rounded-full h-12 text-base">Finalizar compra</Button>
-              </Link>
-            </div>
-          </>
-        )}
-      </aside>
-    </div>
+export function CouponField({ error, applied }: { error: string | null; applied: string | null }) {
+  const coupon = useShopStore((state) => state.coupon);
+  const setCoupon = useShopStore((state) => state.setCoupon);
+  const [value, setValue] = useState(coupon ?? "");
+  if (applied)
+    return (
+      <div className="flex items-center justify-between rounded-full bg-green-soft py-1.5 pl-4 pr-1.5 text-sm text-secondary">
+        <span className="flex items-center gap-2 font-semibold">
+          <Tag className="h-4 w-4" /> Cupom {applied} aplicado
+        </span>
+        <button
+          type="button"
+          aria-label="Remover cupom"
+          onClick={() => {
+            setCoupon(null);
+            setValue("");
+          }}
+          className="grid h-8 w-8 place-items-center rounded-full hover:bg-card"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+    );
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        setCoupon(value.trim() ? value.trim().toUpperCase() : null);
+      }}
+    >
+      <div className="flex gap-2">
+        <label className="relative flex-1">
+          <span className="sr-only">Cupom de desconto</span>
+          <Tag className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <input
+            value={value}
+            onChange={(event) => setValue(event.target.value)}
+            maxLength={40}
+            placeholder="Cupom"
+            className="h-11 w-full rounded-full bg-muted pl-9 pr-3 text-sm uppercase outline-none placeholder:normal-case focus:ring-2 focus:ring-primary/40"
+          />
+        </label>
+        <Button type="submit" variant="outline">
+          Aplicar
+        </Button>
+      </div>
+      {coupon && error && (
+        <p className="mt-2 text-xs text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
   );
 }

@@ -1,439 +1,338 @@
 import "@tanstack/react-start/server-only";
-import { eq, notInArray, sql } from "drizzle-orm";
-import {
-  appearance,
-  banners,
-  categories,
-  coupons,
-  homeConfig,
-  institutional,
-  kits,
-  objectives,
-  orders,
-  products,
-} from "@/data/mock";
-import {
-  auditLogs,
-  catalogCategories,
-  catalogKits,
-  catalogObjectives,
-  catalogProducts,
-  siteBanners,
-  siteContent,
-  siteCoupons,
-  siteSettings,
-} from "@/db/schema";
-import { getDatabase, hasDatabase } from "@/db/client.server";
-import type { AdminData, PublicAdminData } from "@/store/admin-store";
+import { asc, eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import { appearance, homeConfig, institutional } from "@/data/defaults";
+import type {
+  AppearanceConfig,
+  Banner,
+  HomeConfig,
+  InstitutionalContent,
+  SiteContent,
+} from "@/data/types";
+import { homeSections, siteBanners, siteCoupons } from "@/db/schema";
+import { getDatabase, hasDatabase, type Transaction } from "@/db/client.server";
+import { readSettings, saveSetting } from "@/lib/settings.server";
 
-export type StoredAdminData = { data: AdminData; updatedAt: string; version: number };
-declare global {
-  var __agoAdminContent: StoredAdminData | undefined;
+/* --------------------------------- leitura -------------------------------- */
+
+const merge = <T extends object>(base: T, saved: unknown): T =>
+  saved && typeof saved === "object" ? { ...base, ...(saved as Partial<T>) } : base;
+
+export async function readSiteContent(): Promise<SiteContent> {
+  if (!hasDatabase()) {
+    if (process.env.NODE_ENV === "production")
+      throw new Error("DATABASE_URL é obrigatória em produção.");
+    return { home: homeConfig, institutional, appearance, banners: [] };
+  }
+  const [settings, banners] = await Promise.all([
+    readSettings(["home", "institutional", "appearance"]),
+    getDatabase()
+      .select({ data: siteBanners.data })
+      .from(siteBanners)
+      .orderBy(asc(siteBanners.sortOrder)),
+  ]);
+  return {
+    home: merge<HomeConfig>(homeConfig, settings.get("home")?.data),
+    institutional: merge<InstitutionalContent>(institutional, settings.get("institutional")?.data),
+    appearance: merge<AppearanceConfig>(appearance, settings.get("appearance")?.data),
+    banners: banners.map((row) => row.data),
+  };
 }
 
-const seed: AdminData = {
-  categories,
-  objectives,
-  products,
-  kits,
-  banners,
-  coupons,
-  orders,
-  home: homeConfig,
-  institutional,
-  appearance,
-};
-
-export function looksLikeAdminData(value: unknown): value is AdminData {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<AdminData>;
-  return (
-    Array.isArray(candidate.categories) &&
-    Array.isArray(candidate.objectives) &&
-    Array.isArray(candidate.products) &&
-    Array.isArray(candidate.kits) &&
-    Array.isArray(candidate.banners) &&
-    Array.isArray(candidate.coupons) &&
-    Array.isArray(candidate.orders) &&
-    Boolean(candidate.home && candidate.institutional && candidate.appearance)
+const today = () =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "America/Manaus" }).format(new Date());
+export function publicBanners(banners: Banner[], day = today()) {
+  return banners.filter(
+    (banner) =>
+      banner.active &&
+      (!banner.startDate || banner.startDate <= day) &&
+      (!banner.endDate || banner.endDate >= day),
   );
 }
 
-function sanitizedClone(data: AdminData): AdminData {
-  const clean = JSON.parse(
-    JSON.stringify(data, (_key, value) =>
-      typeof value === "string"
-        ? value
-            .replaceAll("\u0000", "")
-            .slice(0, value.startsWith("data:image/") ? 900_000 : 200_000)
-        : value,
-    ),
-  ) as AdminData;
-  if (!looksLikeAdminData(clean)) throw new Error("Conteúdo administrativo inválido.");
-  return clean;
-}
+/* -------------------------------- validação ------------------------------- */
 
-async function contentFilePath() {
-  const path = await import("node:path");
-  return path.join(process.cwd(), ".data", "ago-admin-content.json");
-}
-
-async function readDevelopmentFallback(): Promise<StoredAdminData> {
-  if (globalThis.__agoAdminContent) return globalThis.__agoAdminContent;
-  try {
-    const fs = await import("node:fs/promises");
-    const parsed = JSON.parse(
-      await fs.readFile(await contentFilePath(), "utf8"),
-    ) as StoredAdminData;
-    if (looksLikeAdminData(parsed.data) && typeof parsed.updatedAt === "string")
-      return (globalThis.__agoAdminContent = { ...parsed, version: parsed.version || 1 });
-  } catch {
-    // A primeira execução local começa com o conteúdo padrão.
-  }
-  return (globalThis.__agoAdminContent = {
-    data: structuredClone(seed),
-    updatedAt: new Date(0).toISOString(),
-    version: 1,
+const text = (max: number) => z.string().max(max).default("");
+/** Bloqueia javascript: e outros esquemas perigosos em qualquer link editável. */
+export const linkSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .default("")
+  .refine((value) => !value || /^(https:\/\/|mailto:|tel:|\/(?!\/)|#)/.test(value), {
+    message: "Use um endereço da loja (/produtos) ou https://",
   });
-}
+const image = z
+  .string()
+  .trim()
+  .max(2000)
+  .default("")
+  .refine((value) => !value || /^(https:\/\/|\/)/.test(value), "Envie uma imagem ou use https://");
+const id = z.string().min(1).max(80);
 
-export async function readAdminContent(): Promise<StoredAdminData> {
-  if (!hasDatabase()) {
-    if (process.env.NODE_ENV === "production")
-      throw new Error("DATABASE_URL é obrigatória em produção.");
-    return readDevelopmentFallback();
-  }
+export const homeSchema = z.object({
+  promoBar: z.object({ active: z.boolean(), text: text(160), link: linkSchema }),
+  hero: z.object({
+    title: text(160),
+    subtitle: text(400),
+    image,
+    ctaText: text(40),
+    ctaLink: linkSchema,
+    ctaSecondaryText: text(40),
+    ctaSecondaryLink: linkSchema,
+  }),
+  benefits: z
+    .array(z.object({ id, icon: text(40), title: text(80), description: text(240) }))
+    .max(12),
+  midBanner: z.object({
+    active: z.boolean(),
+    title: text(160),
+    subtitle: text(400),
+    image,
+    ctaText: text(40),
+    ctaLink: linkSchema,
+  }),
+  howItWorks: z
+    .array(
+      z.object({
+        id,
+        step: z.number().int().min(0).max(20),
+        title: text(80),
+        description: text(300),
+        icon: text(40),
+      }),
+    )
+    .max(12),
+  testimonials: z
+    .array(
+      z.object({
+        id,
+        name: text(80),
+        role: text(80),
+        text: text(600),
+        rating: z.number().min(0).max(5),
+      }),
+    )
+    .max(30),
+  aboutShort: z.object({ title: text(160), text: text(2000), image }),
+  faq: z.array(z.object({ id, question: text(200), answer: text(2000) })).max(40),
+  seoTitle: text(120),
+  seoDescription: text(300),
+});
 
-  const db = getDatabase();
-  let rows = await db.select().from(siteContent).where(eq(siteContent.key, "published")).limit(1);
-  if (!rows.length) {
-    await db.insert(siteContent).values({ key: "published", data: seed }).onConflictDoNothing();
-    rows = await db.select().from(siteContent).where(eq(siteContent.key, "published")).limit(1);
-  }
-  const row = rows[0];
-  if (!row || !looksLikeAdminData(row.data))
-    throw new Error("Conteúdo publicado inválido no banco de dados.");
+export const institutionalSchema = z.object({
+  about: text(20_000),
+  howItWorks: text(20_000),
+  deliveryArea: text(20_000),
+  privacy: text(60_000),
+  terms: text(60_000),
+  paymentMethods: text(2000),
+  support: z.object({ email: text(160), phone: text(40), whatsapp: text(40), hours: text(160) }),
+  socials: z.object({
+    instagram: linkSchema,
+    facebook: linkSchema,
+    tiktok: linkSchema,
+    youtube: linkSchema,
+  }),
+});
 
-  const [storage] = await db
-    .select({ key: siteSettings.key })
-    .from(siteSettings)
-    .where(eq(siteSettings.key, "catalog_storage"))
-    .limit(1);
-  if (!storage)
-    return { data: row.data, updatedAt: row.updatedAt.toISOString(), version: row.version };
+const color = z
+  .string()
+  .trim()
+  .max(80)
+  .regex(/^[#a-zA-Z0-9 .,%()/-]+$/, "Cor inválida.");
+export const appearanceSchema = z.object({
+  brandName: text(60),
+  slogan: text(160),
+  logoText: text(60),
+  logoUrl: image.optional(),
+  faviconUrl: image.optional(),
+  primary: color,
+  secondary: color,
+  background: color,
+  buttonColor: color,
+  fontDisplay: z
+    .string()
+    .max(60)
+    .regex(/^[\w -]+$/),
+  fontSans: z
+    .string()
+    .max(60)
+    .regex(/^[\w -]+$/),
+  radius: z
+    .string()
+    .max(8)
+    .regex(/^[\d.]+$/),
+  buttonStyle: z.enum(["rounded", "pill", "square"]),
+});
 
-  const [categoryRows, objectiveRows, productRows, kitRows, bannerRows, couponRows, settings] =
-    await Promise.all([
-      db.select({ data: catalogCategories.data }).from(catalogCategories),
-      db.select({ data: catalogObjectives.data }).from(catalogObjectives),
-      db.select({ data: catalogProducts.data }).from(catalogProducts),
-      db.select({ data: catalogKits.data }).from(catalogKits),
-      db.select({ data: siteBanners.data }).from(siteBanners),
-      db.select({ data: siteCoupons.data }).from(siteCoupons),
-      db.select({ key: siteSettings.key, data: siteSettings.data }).from(siteSettings),
-    ]);
-  const setting = new Map(settings.map((item) => [item.key, item.data]));
-  const normalized: AdminData = {
-    categories: categoryRows.map((item) => item.data),
-    objectives: objectiveRows.map((item) => item.data),
-    products: productRows.map((item) => item.data),
-    kits: kitRows.map((item) => item.data),
-    banners: bannerRows.map((item) => item.data),
-    coupons: couponRows.map((item) => item.data),
-    orders: (setting.get("legacy_orders") as AdminData["orders"] | undefined) ?? [],
-    home: (setting.get("home") as AdminData["home"] | undefined) ?? row.data.home,
-    institutional:
-      (setting.get("institutional") as AdminData["institutional"] | undefined) ??
-      row.data.institutional,
-    appearance:
-      (setting.get("appearance") as AdminData["appearance"] | undefined) ?? row.data.appearance,
-  };
-  if (!looksLikeAdminData(normalized))
-    throw new Error("Conteúdo normalizado inválido no banco de dados.");
-  return { data: normalized, updatedAt: row.updatedAt.toISOString(), version: row.version };
-}
+export const bannerSchema = z.object({
+  id: id.optional(),
+  location: z.enum(["home-hero", "home-mid", "category"]),
+  title: z.string().trim().min(2).max(160),
+  subtitle: text(400),
+  image,
+  link: linkSchema,
+  ctaText: text(40),
+  startDate: z.string().max(10).optional(),
+  endDate: z.string().max(10).optional(),
+  active: z.boolean(),
+  order: z.number().int().min(0).max(999),
+});
 
-export async function writeAdminContent(
-  data: AdminData,
-  actorId?: string,
-  ipHash = "system",
-): Promise<StoredAdminData> {
-  const clean = sanitizedClone(data);
-  const now = new Date();
-  if (!hasDatabase()) {
-    if (process.env.NODE_ENV === "production")
-      throw new Error("DATABASE_URL é obrigatória em produção.");
-    const current = await readDevelopmentFallback();
-    const next = { data: clean, updatedAt: now.toISOString(), version: current.version + 1 };
-    globalThis.__agoAdminContent = next;
-    const fs = await import("node:fs/promises");
-    const path = await contentFilePath();
-    const pathModule = await import("node:path");
-    await fs.mkdir(pathModule.dirname(path), { recursive: true });
-    await fs.writeFile(path, JSON.stringify(next, null, 2), "utf8");
-    return next;
-  }
-
-  const db = getDatabase();
-  const [row] = await db.transaction(async (tx) => {
-    for (const category of clean.categories)
-      await tx
-        .insert(catalogCategories)
-        .values({
-          id: category.id,
-          slug: category.slug,
-          name: category.name,
-          active: category.active,
-          sortOrder: category.order,
-          data: category,
-          updatedBy: actorId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: catalogCategories.id,
-          set: {
-            slug: category.slug,
-            name: category.name,
-            active: category.active,
-            sortOrder: category.order,
-            data: category,
-            updatedBy: actorId,
-            updatedAt: now,
-          },
-        });
-    if (clean.categories.length)
-      await tx.delete(catalogCategories).where(
-        notInArray(
-          catalogCategories.id,
-          clean.categories.map((item) => item.id),
-        ),
-      );
-    else await tx.delete(catalogCategories);
-
-    for (const objective of clean.objectives)
-      await tx
-        .insert(catalogObjectives)
-        .values({
-          id: objective.id,
-          slug: objective.slug,
-          name: objective.name,
-          active: objective.active,
-          sortOrder: objective.order,
-          data: objective,
-          updatedBy: actorId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: catalogObjectives.id,
-          set: {
-            slug: objective.slug,
-            name: objective.name,
-            active: objective.active,
-            sortOrder: objective.order,
-            data: objective,
-            updatedBy: actorId,
-            updatedAt: now,
-          },
-        });
-    if (clean.objectives.length)
-      await tx.delete(catalogObjectives).where(
-        notInArray(
-          catalogObjectives.id,
-          clean.objectives.map((item) => item.id),
-        ),
-      );
-    else await tx.delete(catalogObjectives);
-
-    for (const product of clean.products)
-      await tx
-        .insert(catalogProducts)
-        .values({
-          id: product.id,
-          slug: product.slug,
-          name: product.name,
-          categoryId: product.categoryId,
-          active: product.active,
-          featured: product.featured,
-          priceCents: Math.round(product.price * 100),
-          data: product,
-          updatedBy: actorId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: catalogProducts.id,
-          set: {
-            slug: product.slug,
-            name: product.name,
-            categoryId: product.categoryId,
-            active: product.active,
-            featured: product.featured,
-            priceCents: Math.round(product.price * 100),
-            data: product,
-            updatedBy: actorId,
-            updatedAt: now,
-          },
-        });
-    if (clean.products.length)
-      await tx.delete(catalogProducts).where(
-        notInArray(
-          catalogProducts.id,
-          clean.products.map((item) => item.id),
-        ),
-      );
-    else await tx.delete(catalogProducts);
-
-    for (const kit of clean.kits)
-      await tx
-        .insert(catalogKits)
-        .values({
-          id: kit.id,
-          slug: kit.slug,
-          name: kit.name,
-          active: kit.active,
-          priceCents: Math.round(kit.price * 100),
-          data: kit,
-          updatedBy: actorId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: catalogKits.id,
-          set: {
-            slug: kit.slug,
-            name: kit.name,
-            active: kit.active,
-            priceCents: Math.round(kit.price * 100),
-            data: kit,
-            updatedBy: actorId,
-            updatedAt: now,
-          },
-        });
-    if (clean.kits.length)
-      await tx.delete(catalogKits).where(
-        notInArray(
-          catalogKits.id,
-          clean.kits.map((item) => item.id),
-        ),
-      );
-    else await tx.delete(catalogKits);
-
-    for (const banner of clean.banners)
-      await tx
-        .insert(siteBanners)
-        .values({
-          id: banner.id,
-          location: banner.location,
-          active: banner.active,
-          sortOrder: banner.order,
-          data: banner,
-          updatedBy: actorId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: siteBanners.id,
-          set: {
-            location: banner.location,
-            active: banner.active,
-            sortOrder: banner.order,
-            data: banner,
-            updatedBy: actorId,
-            updatedAt: now,
-          },
-        });
-    if (clean.banners.length)
-      await tx.delete(siteBanners).where(
-        notInArray(
-          siteBanners.id,
-          clean.banners.map((item) => item.id),
-        ),
-      );
-    else await tx.delete(siteBanners);
-
-    for (const coupon of clean.coupons) {
-      const normalizedCoupon = { ...coupon, code: coupon.code.toUpperCase() };
-      await tx
-        .insert(siteCoupons)
-        .values({
-          id: coupon.id,
-          code: normalizedCoupon.code,
-          active: coupon.active,
-          data: normalizedCoupon,
-          updatedBy: actorId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: siteCoupons.id,
-          set: {
-            code: normalizedCoupon.code,
-            active: coupon.active,
-            data: normalizedCoupon,
-            updatedBy: actorId,
-            updatedAt: now,
-          },
-        });
-    }
-    if (clean.coupons.length)
-      await tx.delete(siteCoupons).where(
-        notInArray(
-          siteCoupons.id,
-          clean.coupons.map((item) => item.id),
-        ),
-      );
-    else await tx.delete(siteCoupons);
-
-    const saveSetting = async (key: string, value: (typeof siteSettings.$inferInsert)["data"]) =>
-      tx
-        .insert(siteSettings)
-        .values({ key, data: value, updatedBy: actorId, updatedAt: now })
-        .onConflictDoUpdate({
-          target: siteSettings.key,
-          set: { data: value, updatedBy: actorId, updatedAt: now },
-        });
-    await saveSetting("home", clean.home);
-    await saveSetting("institutional", clean.institutional);
-    await saveSetting("appearance", clean.appearance);
-    await saveSetting("legacy_orders", clean.orders);
-    await saveSetting("catalog_storage", { normalized: true });
-
-    const updated = await tx
-      .insert(siteContent)
-      .values({ key: "published", data: clean, updatedBy: actorId, updatedAt: now })
-      .onConflictDoUpdate({
-        target: siteContent.key,
-        set: {
-          data: clean,
-          updatedBy: actorId,
-          updatedAt: now,
-          version: sql`${siteContent.version} + 1`,
-        },
-      })
-      .returning();
-    await tx.insert(auditLogs).values({
-      actorId,
-      action: "site.autosave",
-      entity: "site_content",
-      entityId: "published",
-      details: { version: updated[0]?.version, storage: "normalized" },
-      ipHash,
-    });
-    return updated;
+export const couponSchema = z
+  .object({
+    id: id.optional(),
+    code: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(/^[A-Z0-9_-]{3,40}$/, "Use letras, números, hífen ou sublinhado."),
+    type: z.enum(["percent", "fixed"]),
+    value: z.number().positive().max(100_000),
+    validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Informe a validade."),
+    minSubtotal: z.number().min(0).max(1_000_000),
+    usageLimit: z.number().int().min(1).max(1_000_000),
+    active: z.boolean(),
+  })
+  .refine((value) => value.type !== "percent" || value.value <= 100, {
+    message: "O desconto não pode passar de 100%.",
+    path: ["value"],
   });
-  if (!row) throw new Error("Não foi possível salvar o conteúdo.");
-  return {
-    data: row.data as AdminData,
-    updatedAt: row.updatedAt.toISOString(),
-    version: row.version,
-  };
+
+/* --------------------------------- gravação ------------------------------- */
+
+export async function saveContent(
+  tx: Transaction,
+  key: "home" | "institutional" | "appearance",
+  data: unknown,
+  actorId: string,
+) {
+  await saveSetting(tx, key, data, actorId);
 }
 
-export function publicAdminContent(data: AdminData): PublicAdminData {
-  return {
-    categories: data.categories,
-    objectives: data.objectives,
-    products: data.products,
-    kits: data.kits,
-    banners: data.banners,
-    home: data.home,
-    institutional: data.institutional,
-    appearance: data.appearance,
+export async function saveBanner(
+  tx: Transaction,
+  input: z.infer<typeof bannerSchema>,
+  actorId: string,
+) {
+  const data: Banner = { ...input, id: input.id ?? crypto.randomUUID() };
+  const values = {
+    location: data.location,
+    active: data.active,
+    sortOrder: data.order,
+    data,
+    updatedBy: actorId,
+    updatedAt: new Date(),
   };
+  await tx
+    .insert(siteBanners)
+    .values({ id: data.id, ...values })
+    .onConflictDoUpdate({ target: siteBanners.id, set: values });
+  return data;
+}
+
+/** "used" é mantido pelo checkout e nunca vem do painel. */
+export async function saveCoupon(
+  tx: Transaction,
+  input: z.infer<typeof couponSchema>,
+  actorId: string,
+) {
+  const couponId = input.id ?? crypto.randomUUID();
+  const [current] = await tx
+    .select()
+    .from(siteCoupons)
+    .where(eq(siteCoupons.id, couponId))
+    .for("update");
+  const data = { ...input, id: couponId, used: Number(current?.data.used ?? 0) };
+  const values = {
+    code: data.code,
+    active: data.active,
+    data,
+    updatedBy: actorId,
+    updatedAt: new Date(),
+  };
+  if (current) await tx.update(siteCoupons).set(values).where(eq(siteCoupons.id, couponId));
+  else await tx.insert(siteCoupons).values({ id: couponId, ...values });
+  return data;
+}
+
+/* --------------------------- seções da página inicial ---------------------- */
+
+export const homeSectionSchema = z
+  .object({
+    id: z.string().uuid().optional(),
+    type: z.enum([
+      "hero",
+      "benefits",
+      "categories",
+      "products",
+      "brands",
+      "banner",
+      "howItWorks",
+      "testimonials",
+      "about",
+      "faq",
+      "delivery",
+    ]),
+    kicker: text(60),
+    title: text(120),
+    subtitle: text(240),
+    source: z
+      .enum([
+        "featured",
+        "new",
+        "promo",
+        "bestsellers",
+        "category",
+        "brand",
+        "collection",
+        "manual",
+      ])
+      .nullable()
+      .default(null),
+    sourceId: z.string().max(80).nullable().default(null),
+    itemIds: z.array(z.string().max(80)).max(60).default([]),
+    itemLimit: z.number().int().min(1).max(24).default(8),
+    active: z.boolean(),
+  })
+  .refine((value) => value.type !== "products" || value.source, {
+    message: "Escolha de onde vêm os produtos da seção.",
+    path: ["source"],
+  });
+export const homeSectionsSchema = z.object({ sections: z.array(homeSectionSchema).max(40) });
+
+export async function saveHomeSections(
+  tx: Transaction,
+  sections: z.infer<typeof homeSectionSchema>[],
+) {
+  const existing = await tx.select({ id: homeSections.id }).from(homeSections).for("update");
+  const keep = new Set(sections.flatMap((section) => section.id ?? []));
+  for (const row of existing)
+    if (!keep.has(row.id)) await tx.delete(homeSections).where(eq(homeSections.id, row.id));
+  for (const [index, { id: sectionId, ...section }] of sections.entries()) {
+    const values = { ...section, sortOrder: index + 1, updatedAt: new Date() };
+    if (sectionId && existing.some((row) => row.id === sectionId))
+      await tx.update(homeSections).set(values).where(eq(homeSections.id, sectionId));
+    else await tx.insert(homeSections).values(values);
+  }
+}
+
+/** Textos publicados que ainda citam o segmento anterior, para a equipe revisar. */
+export async function findOutdatedContent() {
+  const { rows } = await getDatabase().execute<{ place: string }>(sql`
+    with meal as (select 'refei[cç][aãoõ]|marmita|card[aá]pio|assinatura|low ?carb|nutricion'::text as expression)
+    select 'Conteúdo institucional: ' || case f.key when 'about' then 'Sobre' when 'howItWorks' then 'Como funciona'
+        when 'deliveryArea' then 'Entregas' when 'privacy' then 'Privacidade' when 'terms' then 'Termos'
+        else 'Formas de pagamento' end as place
+      from site_settings s, jsonb_each_text(s.data) f, meal
+      where s.key = 'institutional' and f.key in ('about','howItWorks','deliveryArea','privacy','terms','paymentMethods')
+        and f.value ~* meal.expression
+    union all select 'Página inicial' from site_settings s, meal where s.key = 'home' and s.data::text ~* meal.expression
+    union all select 'Banner: ' || (b.data->>'title') from site_banners b, meal where b.active and b.data::text ~* meal.expression
+    union all select 'Categoria: ' || c.name from catalog_categories c, meal
+      where c.active and c.archived_at is null and (c.name || c.description || c.seo_text) ~* meal.expression
+    union all select 'Produto: ' || p.name from emporium_products p, meal
+      where p.active and p.archived_at is null and (p.name || ' ' || p.short_description) ~* 'marmita|card[aá]pio|low ?carb'`);
+  return rows.map((row) => row.place).slice(0, 30);
 }

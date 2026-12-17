@@ -1,36 +1,71 @@
-# Loja agô / Agons
+# Loja agô
 
-Loja full-stack em TanStack Start, com checkout hospedado da Stripe, painel administrativo protegido, catálogo de refeições, Empório e e-mails transacionais via Resend. Em produção, conteúdo, produtos, aparência, pedidos, sessões, recuperação de senha e histórico de e-mails usam PostgreSQL.
+Empório digital em TanStack Start, React e PostgreSQL. Categorias, atributos, produtos, página inicial, entregas e textos são administrados pelo painel, sem alterar código.
 
-## Desenvolvimento
+## Rodar no computador
 
-1. Copie `.env.example` para `.env.local` e preencha os valores sem enviá-los ao Git.
-2. Rode `npm install`.
-3. Rode `npm run dev` e abra `http://localhost:8080`.
-4. O painel fica em `/central-agons-92x/entrar`.
+1. Copie `.env.example` para `.env.local` e preencha os valores. Não envie esse arquivo ao Git.
+2. Instale e suba um banco local:
+
+```bash
+npm install
+npm run db:local
+```
+
+O comando mostra o endereço do banco. Use-o em `DATABASE_URL` e deixe esse terminal aberto. Se preferir, use um PostgreSQL seu.
+
+3. Em outro terminal, com `DATABASE_URL` definida, crie as tabelas e abra a loja:
+
+```bash
+npm run db:migrate
+npm run dev
+```
+
+A loja abre em `http://localhost:8080` e o painel em `/central-agons-92x/entrar`.
+
+Para começar com um catálogo de exemplo, rode `npm run db:demo` com a loja aberta. Ele só aceita endereço local, recusa produção e nunca é necessário.
+
+## O que o painel administra
+
+| Área          | Conteúdo                                                                          |
+| ------------- | --------------------------------------------------------------------------------- |
+| Catálogo      | Produtos, variações, categorias em níveis, marcas, atributos, coleções e combos   |
+| Estoque       | Saldo, reservas, entradas, saídas, contagens, lotes e validade                    |
+| Comercial     | Pedidos, separação, clientes, fidelidade, cupons, promoções e assinaturas antigas |
+| Logística     | Agenda, regiões, taxas e prazos                                                   |
+| Marketing     | Seções da página inicial, banners e textos                                        |
+| Configurações | Aparência, contato, usuários, permissões e auditoria                              |
+
+## Regras que valem saber
+
+- Preço, SKU e estoque ficam na **variação**. Todo produto tem pelo menos uma.
+- O estoque é reservado ao abrir o pagamento e baixado quando a Stripe confirma. Sem pagamento em 15 minutos, volta para a loja.
+- Desativar uma categoria a esconde do menu. Os produtos dela continuam à venda.
+- Arquivar não apaga. Pedidos antigos mantêm nome, preço e foto do momento da compra.
+- Reembolso antes do envio devolve o estoque. Depois do envio, só ao registrar a devolução.
 
 ## E-mails automáticos
 
-- Recuperação de senha de clientes cadastrados com link único de 30 minutos.
-- Recuperação administrativa separada, sem misturar contas de clientes e operadores.
-- E-mail de boas-vindas após o cadastro do cliente.
-- Confirmação de pagamento validado pela Stripe.
-- Pedido em preparação.
-- Pedido saiu para entrega: “sua marmita está quase chegando”.
-- Pedido entregue ou cancelado.
-- Estoque baixo do Empório, com cinco unidades ou menos, enviado para a operação.
-
-Os e-mails de andamento são idempotentes: o mesmo evento de um pedido não gera mensagens duplicadas.
-
-Sem `DATABASE_URL`, o site público usa o conteúdo local de `.data` e o login de desenvolvimento usa as credenciais do ambiente. Produção recusa iniciar corretamente sem PostgreSQL e segredos.
+Boas-vindas, recuperação de senha, pagamento confirmado ou recusado, pedido em separação, pronto para retirada, enviado, entregue, cancelado e reembolsado. A operação recebe aviso de pedido novo, estoque baixo e pagamento que chegou depois do cancelamento. O mesmo evento nunca gera dois e-mails.
 
 ## Comandos
 
-- `npm run typecheck`: valida TypeScript.
-- `npm run build`: gera o servidor em `.output`.
-- `npm run db:generate`: cria uma migração após alterar o schema.
-- `npm run db:migrate`: aplica migrações no banco configurado.
-- `npm run db:import-local`: copia o conteúdo atual de `.data/ago-admin-content.json` para o PostgreSQL.
-- `npm start`: inicia o build de produção.
+| Comando                              | Para quê                                                                |
+| ------------------------------------ | ----------------------------------------------------------------------- |
+| `npm run dev`                        | Loja em desenvolvimento                                                 |
+| `npm run build` e `npm start`        | Versão de produção                                                      |
+| `npm run typecheck` e `npm run lint` | Verificação de código                                                   |
+| `npm test`                           | Regras e integração com banco (exige `npm run db:local` aberto)         |
+| `npm run test:e2e`                   | Navegador de ponta a ponta (exige `npm run build` e `npm run db:local`) |
+| `npm run db:generate`                | Cria uma migração após mudar o schema                                   |
+| `npm run db:migrate`                 | Aplica as migrações no banco configurado                                |
+| `npm run db:demo`                    | Catálogo de exemplo, só local                                           |
 
-Veja [DEPLOY.md](./DEPLOY.md) para publicação e [SECURITY.md](./SECURITY.md) para controles e checklist de pentest.
+Na primeira vez, os testes de navegador precisam de `npx playwright install chromium`.
+
+## Documentação
+
+- [Migração para o empório](./docs/MIGRACAO_EMPORIO.md): backup, validação e volta
+- [Encerramento das assinaturas](./docs/DESCONTINUACAO_ASSINATURAS.md)
+- [Plano e decisões da reestruturação](./docs/EMPORIUM_REFACTOR_PLAN.md)
+- [Publicação](./DEPLOY.md), [Stripe](./STRIPE_SETUP.md) e [Segurança](./SECURITY.md)

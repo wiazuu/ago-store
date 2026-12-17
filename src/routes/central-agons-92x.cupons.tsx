@@ -1,196 +1,209 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { useAdminStore } from "@/store/admin-store";
-import type { Coupon } from "@/data/types";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { brl } from "@/lib/format";
-import { Plus, Pencil, Trash2 } from "lucide-react";
+  MoneyField,
+  NumberField,
+  SelectField,
+  SwitchField,
+  TextField,
+} from "@/components/admin/fields";
+import {
+  Badge,
+  ConfirmDialog,
+  DataTable,
+  EmptyState,
+  FormPanel,
+  PageHeader,
+  QueryState,
+  same,
+  type Confirmation,
+} from "@/components/admin/ui";
+import { Button } from "@/components/ui/button";
+import {
+  formatDate,
+  todayKey,
+  useAdminAction,
+  useAdminQuery,
+  type ActionInput,
+} from "@/lib/admin-client";
+import { money } from "@/lib/format";
 
-export const Route = createFileRoute("/central-agons-92x/cupons")({ component: AdminCupons });
+export const Route = createFileRoute("/central-agons-92x/cupons")({ component: Coupons });
 
-const empty: Coupon = {
-  id: "",
-  code: "",
-  type: "percent",
-  value: 10,
-  validUntil: "2026-12-31",
-  minSubtotal: 0,
-  usageLimit: 100,
-  used: 0,
-  active: true,
-};
+type Input = ActionInput<"coupon.save">;
 
-function AdminCupons() {
-  const items = useAdminStore((s) => s.coupons);
-  const upsert = useAdminStore((s) => s.upsertCoupon);
-  const del = useAdminStore((s) => s.deleteCoupon);
-  const [editing, setEditing] = useState<Coupon | null>(null);
-  const [open, setOpen] = useState(false);
-
+function Coupons() {
+  const query = useAdminQuery("coupons");
+  const [editing, setEditing] = useState<Input | null>(null);
+  const [confirming, setConfirming] = useState<Confirmation | null>(null);
+  const remove = useAdminAction("coupon.delete", { success: "Cupom excluído." });
+  const blank: Input = {
+    code: "",
+    type: "percent",
+    value: 10,
+    validUntil: todayKey(30),
+    minSubtotal: 0,
+    usageLimit: 100,
+    active: true,
+  };
   return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        <Button
-          onClick={() => {
-            setEditing({ ...empty, id: `cp${Date.now()}` });
-            setOpen(true);
-          }}
-          className="rounded-full"
-        >
-          <Plus className="w-4 h-4" /> Novo cupom
+    <>
+      <PageHeader title="Cupons">
+        <Button onClick={() => setEditing(blank)}>
+          <Plus /> Novo cupom
         </Button>
-      </div>
-      <div className="bg-card rounded-2xl brand-shadow overflow-hidden">
-        <table className="w-full text-sm">
-          <thead className="bg-muted text-xs uppercase text-muted-foreground">
-            <tr>
-              <th className="text-left p-3">Código</th>
-              <th className="text-left p-3">Tipo</th>
-              <th className="text-right p-3">Valor</th>
-              <th className="text-right p-3">Mínimo</th>
-              <th className="text-center p-3">Usos</th>
-              <th className="text-center p-3">Ativo</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((c) => (
-              <tr key={c.id} className="border-t">
-                <td className="p-3 font-mono font-medium">{c.code}</td>
-                <td className="p-3">{c.type}</td>
-                <td className="p-3 text-right">
-                  {c.type === "percent" ? `${c.value}%` : brl(c.value)}
-                </td>
-                <td className="p-3 text-right">{brl(c.minSubtotal)}</td>
-                <td className="p-3 text-center">
-                  {c.used}/{c.usageLimit}
-                </td>
-                <td className="p-3 text-center">
-                  <span
-                    className={`text-xs px-2 py-0.5 rounded-full ${c.active ? "bg-secondary/20 text-secondary" : "bg-muted text-muted-foreground"}`}
-                  >
-                    {c.active ? "Sim" : "Não"}
-                  </span>
-                </td>
-                <td className="p-3 text-right">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    onClick={() => {
-                      setEditing({ ...c });
-                      setOpen(true);
-                    }}
-                  >
-                    <Pencil className="w-4 h-4" />
-                  </Button>
-                  <Button size="icon" variant="ghost" onClick={() => del(c.id)}>
-                    <Trash2 className="w-4 h-4" />
-                  </Button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      </PageHeader>
+      <QueryState query={query}>
+        {(rows) =>
+          rows.length === 0 ? (
+            <EmptyState title="Nenhum cupom ainda" />
+          ) : (
+            <DataTable
+              label="Cupons"
+              head={["Código", "Desconto", "Validade", "Usos", "Situação", ""]}
+            >
+              {rows.map(({ used, ...row }) => {
+                const expired = row.validUntil < todayKey();
+                const full = used >= row.usageLimit;
+                return (
+                  <tr key={row.id}>
+                    <td className="font-mono font-bold">{row.code}</td>
+                    <td>
+                      {row.type === "percent" ? `${row.value}%` : money(row.value * 100)}
+                      {row.minSubtotal > 0 && (
+                        <div className="text-xs text-muted-foreground">
+                          a partir de {money(row.minSubtotal * 100)}
+                        </div>
+                      )}
+                    </td>
+                    <td>{formatDate(row.validUntil)}</td>
+                    <td>
+                      {used} de {row.usageLimit}
+                    </td>
+                    <td>
+                      {!row.active ? (
+                        <Badge>Desativado</Badge>
+                      ) : expired ? (
+                        <Badge tone="warn">Vencido</Badge>
+                      ) : full ? (
+                        <Badge tone="warn">Esgotado</Badge>
+                      ) : (
+                        <Badge tone="good">Valendo</Badge>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap text-right">
+                      <Button size="sm" variant="ghost" onClick={() => setEditing(row)}>
+                        <Pencil /> Editar
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        aria-label={`Excluir ${row.code}`}
+                        onClick={() =>
+                          setConfirming({
+                            title: `Excluir o cupom ${row.code}?`,
+                            description:
+                              "Os pedidos que já usaram o cupom não mudam. Para apenas pausar, desative.",
+                            confirm: "Excluir cupom",
+                            destructive: true,
+                            run: () => remove.mutate({ id: row.id }),
+                          })
+                        }
+                      >
+                        <Trash2 />
+                      </Button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </DataTable>
+          )
+        }
+      </QueryState>
+      {editing && (
+        <CouponForm key={editing.id ?? "novo"} initial={editing} onClose={() => setEditing(null)} />
+      )}
+      <ConfirmDialog value={confirming} onClose={() => setConfirming(null)} />
+    </>
+  );
+}
 
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{editing?.code || "Novo cupom"}</DialogTitle>
-          </DialogHeader>
-          {editing && (
-            <div className="space-y-3">
-              <div>
-                <Label>Código</Label>
-                <Input
-                  value={editing.code}
-                  onChange={(e) => setEditing({ ...editing, code: e.target.value.toUpperCase() })}
-                />
-              </div>
-              <div>
-                <Label>Tipo</Label>
-                <Select
-                  value={editing.type}
-                  onValueChange={(v) => setEditing({ ...editing, type: v as Coupon["type"] })}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="percent">Percentual</SelectItem>
-                    <SelectItem value="fixed">Valor fixo</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label>Valor</Label>
-                  <Input
-                    type="number"
-                    value={editing.value}
-                    onChange={(e) => setEditing({ ...editing, value: +e.target.value })}
-                  />
-                </div>
-                <div>
-                  <Label>Mínimo</Label>
-                  <Input
-                    type="number"
-                    value={editing.minSubtotal}
-                    onChange={(e) => setEditing({ ...editing, minSubtotal: +e.target.value })}
-                  />
-                </div>
-                <div>
-                  <Label>Validade</Label>
-                  <Input
-                    type="date"
-                    value={editing.validUntil}
-                    onChange={(e) => setEditing({ ...editing, validUntil: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <Label>Limite de uso</Label>
-                  <Input
-                    type="number"
-                    value={editing.usageLimit}
-                    onChange={(e) => setEditing({ ...editing, usageLimit: +e.target.value })}
-                  />
-                </div>
-              </div>
-              <label className="flex items-center gap-2">
-                <Switch
-                  checked={editing.active}
-                  onCheckedChange={(v) => setEditing({ ...editing, active: v })}
-                />{" "}
-                Ativo
-              </label>
-              <div className="flex justify-end gap-2">
-                <Button variant="outline" onClick={() => setOpen(false)}>
-                  Cancelar
-                </Button>
-                <Button
-                  onClick={() => {
-                    upsert(editing);
-                    setOpen(false);
-                  }}
-                >
-                  Salvar
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
-    </div>
+function CouponForm({ initial, onClose }: { initial: Input; onClose: () => void }) {
+  const [form, setForm] = useState(initial);
+  const save = useAdminAction("coupon.save", { success: "Cupom salvo.", onDone: onClose });
+  const set = (changes: Partial<Input>) => setForm((current) => ({ ...current, ...changes }));
+  return (
+    <FormPanel
+      title={form.id ? `Editar ${initial.code}` : "Novo cupom"}
+      dirty={!same(form, initial)}
+      saving={save.isPending}
+      error={save.error}
+      onClose={onClose}
+      onSubmit={() => save.mutate(form)}
+    >
+      <TextField
+        label="Código"
+        name="code"
+        required
+        maxLength={40}
+        placeholder="BEMVINDO10"
+        value={form.code}
+        onChange={(code) => set({ code: code.toUpperCase() })}
+      />
+      <SelectField
+        label="Tipo de desconto"
+        name="type"
+        value={form.type}
+        options={[
+          { value: "percent", label: "Porcentagem" },
+          { value: "fixed", label: "Valor em reais" },
+        ]}
+        onChange={(type) => set({ type })}
+      />
+      {form.type === "percent" ? (
+        <NumberField
+          key="percent"
+          label="Desconto"
+          suffix="%"
+          name="value"
+          required
+          scale={100}
+          value={Math.round(form.value * 100)}
+          onChange={(value) => set({ value: (value ?? 0) / 100 })}
+        />
+      ) : (
+        <MoneyField
+          key="fixed"
+          label="Desconto"
+          name="value"
+          required
+          value={Math.round(form.value * 100)}
+          onChange={(value) => set({ value: (value ?? 0) / 100 })}
+        />
+      )}
+      <MoneyField
+        label="Compra mínima"
+        name="minSubtotal"
+        value={Math.round(form.minSubtotal * 100)}
+        onChange={(value) => set({ minSubtotal: (value ?? 0) / 100 })}
+      />
+      <TextField
+        label="Válido até"
+        name="validUntil"
+        type="date"
+        required
+        value={form.validUntil}
+        onChange={(validUntil) => set({ validUntil })}
+      />
+      <NumberField
+        label="Limite de usos"
+        name="usageLimit"
+        required
+        value={form.usageLimit}
+        onChange={(value) => set({ usageLimit: value ?? 0 })}
+      />
+      <SwitchField label="Ativo" checked={form.active} onChange={(active) => set({ active })} />
+    </FormPanel>
   );
 }
